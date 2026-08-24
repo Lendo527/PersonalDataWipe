@@ -312,8 +312,8 @@ function Invoke-M02RecycleBin {
                 }
             }
         }
-        # 兜底：直接清空 $Recycle.Bin（跳过 desktop.ini 等系统保护文件）
-        Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object {
+        # 兜底：直接清空 $Recycle.Bin（本地磁盘 DriveType=3 与可移动磁盘 DriveType=2，跳过 desktop.ini 等系统保护文件）
+        Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=2 or DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object {
             $rbPath = Join-Path $_.DeviceID '$Recycle.Bin'
             if (Test-Path $rbPath) {
                 Get-ChildItem -LiteralPath $rbPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
@@ -374,6 +374,8 @@ function Invoke-M04CmdHistory {
     # PowerShell PSReadLine 历史（Windows PowerShell 5.1 与 PowerShell 7 路径不同，均需清理）
     Remove-PathSafe -Path "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt" -Stage "M04 PSReadLine"
     Remove-PathSafe -Path "$env:APPDATA\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt" -Stage "M04 PSReadLine"
+    # VSCode 集成终端历史：5.1 与 7 的 host 文件各有一份，均需清理
+    Remove-PathSafe -Path "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\Visual Studio Code_host_history.txt" -Stage "M04 PSReadLine"
     Remove-PathSafe -Path "$env:APPDATA\Microsoft\PowerShell\PSReadLine\Visual Studio Code_host_history.txt" -Stage "M04 PSReadLine"
     # CMD 历史（注册表）
     Remove-RegistryKey -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU" -Stage "M04 RunMRU"
@@ -463,6 +465,8 @@ function Invoke-M07Browsers {
     }
     # Edge 账户信息除 User Data 外还缓存在注册表 Profiles 子键，仅删目录重启后 Edge 会从注册表恢复账户显示
     Remove-RegistryKey -Path "HKCU:\Software\Microsoft\Edge\Profiles" -Stage "M07 Edge"
+    # Edge 异常关闭时的恢复备份目录，同样含账户与浏览数据
+    Remove-PathSafe -Path "$env:LOCALAPPDATA\Microsoft\Edge\User Data - Recreate" -Stage "M07 Edge"
     # Firefox 全局配置
     Remove-PathSafe -Path "$env:APPDATA\Mozilla\Firefox\profiles.ini" -Stage "M07 Firefox"
     Write-Log "[M07] 完成" "Success"
@@ -942,57 +946,63 @@ function Invoke-M20MicrosoftUltimate {
             } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "停止服务 $svc 失败: $($_.Exception.Message)" }
         }
     }
-    # IdentityStore 含 Cache/Privileged 子键（账户列表缓存）；ProtectedStorage 为账户映射；IdentityCRL 为登录态
-    @(
-        "HKCU:\Software\Microsoft\IdentityCRL",
-        "HKCU:\Software\Microsoft\IdentityStore",
-        "HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage"
-    ) | ForEach-Object { Remove-RegistryKey -Path $_ -Stage "M20.5 Reg" }
-    # IE Main\Identity 通常是 DWORD 值而非子键，Test-Path 对值返回 false 会静默跳过，需用 Remove-ItemProperty
-    $ieMainPath = "HKCU:\Software\Microsoft\Internet Explorer\Main"
-    if (Test-Path $ieMainPath) {
-        if ($script:TestMode) {
-            if (Get-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction SilentlyContinue) {
-                Write-Log "  [TEST][REGVAL] $ieMainPath\Identity" -Level "Warning"
-                $script:Stats.Deleted++
+    # 删除过程用 try/finally 包裹：即使中途异常或 Ctrl+C 中断，finally 也会重启 WAM 服务，避免系统登录功能遗留瘫痪
+    try {
+        # IdentityStore 含 Cache/Privileged 子键（账户列表缓存）；ProtectedStorage 为账户映射；IdentityCRL 为登录态
+        @(
+            "HKCU:\Software\Microsoft\IdentityCRL",
+            "HKCU:\Software\Microsoft\IdentityStore",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage"
+        ) | ForEach-Object { Remove-RegistryKey -Path $_ -Stage "M20.5 Reg" }
+        # IE Main\Identity 通常是 DWORD 值而非子键，Test-Path 对值返回 false 会静默跳过，需用 Remove-ItemProperty
+        $ieMainPath = "HKCU:\Software\Microsoft\Internet Explorer\Main"
+        if (Test-Path $ieMainPath) {
+            if ($script:TestMode) {
+                if (Get-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction SilentlyContinue) {
+                    Write-Log "  [TEST][REGVAL] $ieMainPath\Identity" -Level "Warning"
+                    $script:Stats.Deleted++
+                } else {
+                    $script:Stats.Skipped++
+                }
             } else {
-                $script:Stats.Skipped++
+                try {
+                    Remove-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction Stop
+                    Write-Log "  [#regval] [REGDELVAL] $ieMainPath\Identity" -Level "Success"
+                    $script:Stats.Deleted++
+                } catch {
+                    Write-Log "  [REGVALSKIP] $ieMainPath\Identity 不存在或无法删除" -Level "Info"
+                    $script:Stats.Skipped++
+                }
             }
+        }
+        if (-not $script:TestMode) {
+            # reg.exe 是原生程序，失败时设 $LASTEXITCODE 而非抛异常，需检查退出码
+            reg delete "HKU\.DEFAULT\Software\Microsoft\IdentityCRL" /f 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
+                # 退出码 1 通常表示键不存在，属正常情况；其他码记为错误
+                Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $LASTEXITCODE"
+            }
+            try {
+                $sidPaths = Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^S-1-5-21-" }
+                foreach ($sidPath in $sidPaths) {
+                    $identityCRLPath = Join-Path $sidPath.PSPath "Software\Microsoft\IdentityCRL"
+                    # 统一走 Remove-PathSafe 以进入统计与日志（Remove-Item -LiteralPath 支持 HKU 下的注册表路径）
+                    Remove-PathSafe -Path $identityCRLPath -Stage "M20.5 HKU"
+                }
+            } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU 清理: $($_.Exception.Message)" }
         } else {
-            try {
-                Remove-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction Stop
-                Write-Log "  [#regval] [REGDELVAL] $ieMainPath\Identity" -Level "Success"
-                $script:Stats.Deleted++
-            } catch {
-                Write-Log "  [REGVALSKIP] $ieMainPath\Identity 不存在或无法删除" -Level "Info"
-                $script:Stats.Skipped++
+            Write-Log "  [TEST] 将清理 HKU IdentityCRL" -Level "Warning"
+        }
+    } finally {
+        # 删完重启 WAM 服务（否则 Edge/Office 等无法登录新账户）；finally 保证异常/中断时也会执行
+        if (-not $script:TestMode) {
+            foreach ($svc in $wamServices) {
+                try {
+                    Start-Service -Name $svc -ErrorAction Stop
+                    Write-Log "  已启动服务: $svc"
+                } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "启动服务 $svc 失败: $($_.Exception.Message)" }
             }
         }
-    }
-    if (-not $script:TestMode) {
-        # reg.exe 是原生程序，失败时设 $LASTEXITCODE 而非抛异常，需检查退出码
-        reg delete "HKU\.DEFAULT\Software\Microsoft\IdentityCRL" /f 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
-            # 退出码 1 通常表示键不存在，属正常情况；其他码记为错误
-            Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $LASTEXITCODE"
-        }
-        try {
-            $sidPaths = Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^S-1-5-21-" }
-            foreach ($sidPath in $sidPaths) {
-                $identityCRLPath = Join-Path $sidPath.PSPath "Software\Microsoft\IdentityCRL"
-                # 统一走 Remove-PathSafe 以进入统计与日志（Remove-Item -LiteralPath 支持 HKU 下的注册表路径）
-                Remove-PathSafe -Path $identityCRLPath -Stage "M20.5 HKU"
-            }
-        } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU 清理: $($_.Exception.Message)" }
-        # 删完重启 WAM 服务（否则 Edge/Office 等无法登录新账户）
-        foreach ($svc in $wamServices) {
-            try {
-                Start-Service -Name $svc -ErrorAction Stop
-                Write-Log "  已启动服务: $svc"
-            } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "启动服务 $svc 失败: $($_.Exception.Message)" }
-        }
-    } else {
-        Write-Log "  [TEST] 将清理 HKU IdentityCRL" -Level "Warning"
     }
     # 6. 凭据管理器全清
     Write-Log "[M20.6] 清空凭据管理器..." "Step"
@@ -1006,16 +1016,19 @@ function Invoke-M20MicrosoftUltimate {
             if ($_ -match '^\s*(Target|目标)\s*:\s*(.+)$') {
                 $target = $Matches[2].Trim()
                 # target 可能含空格（如 TERMSRV:host），需用引号包裹避免被解析为多个参数
-                if ($target) { cmdkey "/delete:$target" 2>$null; Write-Log "  已删除凭据: $target" }
+                if ($target) { cmdkey "/delete:$target" 2>$null; Write-Log "  已删除凭据: $target"; $script:Stats.Deleted++ }
             }
         }
     }
     # PasswordVault（WinRT 类型在 Win10+ 自动加载，无需 Add-Type）
+    # 注意：RetrieveAll 只读安全，但 Remove 会真实删除凭据，测试模式必须跳过 Remove
     try {
         $vaultType = [Windows.Security.Credentials.PasswordVault, Windows.Security.Credentials, ContentType = WindowsRuntime]
         $vault = [Activator]::CreateInstance($vaultType)
         $all = @($vault.RetrieveAll())
-        if ($null -ne $all -and $all.Count -gt 0) {
+        if ($script:TestMode) {
+            Write-Log "  [TEST] 将清空 PasswordVault（$($all.Count) 条）" -Level "Warning"
+        } elseif ($all.Count -gt 0) {
             foreach ($c in $all) { try { $vault.Remove($c) } catch { } }
             Write-Log "  PasswordVault 已清空（$($all.Count) 条）"
         } else {
