@@ -1,44 +1,464 @@
 ﻿# ============================================
 # PersonalDataWipe
 # 适用系统：Windows 10 / Windows 11
-# 用途：换电脑前彻底清除本机所有个人使用记录与凭证
-# 模块按从简单到困难排序，统一执行并实时显示进度
+# 用途：换电脑 / 退租 / 二手出售前，清理本机个人使用记录与凭证
+#
+# 安全声明：本脚本执行的是「逻辑删除」（Remove-Item / 注册表删除 / 应用级登出），
+#           不是防取证级擦除。被删除的文件在 SSD（TRIM/Wear-Leveling）、
+#           云同步端、卷影副本（VSS）、备份中可能仍然存在并可被恢复。
+#           如需降低可恢复性，可显式使用 -SecureErase（cipher /w 空闲空间擦除，
+#           best-effort，SSD 不保证）与 -IncludeVss（删除卷影副本）。
 # ============================================
 
 #Requires -Version 5.1
 
+<#
+.SYNOPSIS
+    清理 Windows 本机个人数据（逻辑删除）。
+
+.DESCRIPTION
+    默认作用域：当前用户 profile + HKCU + 当前用户 Appx。
+    其他用户、非系统盘、可移动盘、机器级（%ProgramData% / Program Files）目录
+    必须分别使用 -AllUsers / -IncludeOtherDrives / -IncludeRemovable / -SystemWide 显式开启。
+
+    测试模式（WIPE_TEST_MODE 环境变量或 -TestMode）：不删除任何文件、不写注册表、
+    不停服务、不修改 Appx、不执行 cmdkey / wsl / git config / wevtutil 等副作用，
+    也不终止任何进程。仅做只读枚举与计划输出。
+
+.PARAMETER AllUsers
+    清理其他用户的数据（HKEY_USERS 下其他 SID 的键、所有用户的回收站目录）。
+    默认只处理当前用户。
+
+.PARAMETER IncludeOtherDrives
+    允许处理非系统盘上的目标（如 D:\Steam 等）。默认只处理系统盘。
+
+.PARAMETER IncludeRemovable
+    允许处理可移动盘（U 盘 / 移动硬盘）的回收站。默认跳过。
+
+.PARAMETER SystemWide
+    允许处理机器级目录（%ProgramData%、Program Files）。默认跳过并提示。
+
+.PARAMETER SecureErase
+    清理结束后对已启用磁盘执行 cipher /w 空闲空间擦除（best-effort，SSD 不保证）。
+
+.PARAMETER IncludeVss
+    删除卷影副本（vssadmin delete shadows）。需二次确认；测试模式跳过。
+
+.PARAMETER NonInteractive
+    不进行任何交互（不 Read-Host、不 pause）。必须同时指定 -Yes，否则直接退出。
+
+.PARAMETER Yes
+    跳过开始前的 Y/N 确认。
+
+.PARAMETER TestMode
+    强制进入测试模式（等价于 WIPE_TEST_MODE=1）。
+
+.PARAMETER LogPath
+    自定义日志路径。默认写入当前用户桌面。
+
+.EXAMPLE
+    $env:WIPE_TEST_MODE='1'; .\PersonalDataWipe.ps1
+
+.EXAMPLE
+    .\PersonalDataWipe.ps1 -SystemWide -IncludeOtherDrives
+
+.NOTES
+    作者: Lendo527
+    项目: https://github.com/Lendo527/PersonalDataWipe
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$AllUsers,
+    [switch]$IncludeOtherDrives,
+    [switch]$IncludeRemovable,
+    [switch]$SystemWide,
+    [switch]$SecureErase,
+    [switch]$IncludeVss,
+    [switch]$NonInteractive,
+    [switch]$Yes,
+    [switch]$TestMode,
+    [string]$LogPath
+)
+
 $ErrorActionPreference = "Continue"
 
-# ========== 全局配置 ==========
-$script:LogFile = "$env:USERPROFILE\Desktop\PersonalDataWipe_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
-$script:ErrorRecords = @()
-$script:Stats = @{ Deleted = 0; Failed = 0; Skipped = 0 }
-$script:ModuleStats = @{}  # 每模块独立统计
-$script:OpCounter = 0      # 全局操作计数器
-$script:TestMode = $false  # 测试模式：只扫描不删除
-$script:TranscriptActive = $false  # Start-Transcript 是否启动成功（影响末尾日志提示）
+# ========== 版本与常量 ==========
+$script:Version = "2.0.0"
+$script:BuildDate = "2026-12-18"
+$script:ProcStopTimeoutSec = 10
+$script:DeleteRetries = 3
+$script:DeleteRetryDelayMs = 500
+$script:RecycleBinNamespace = 0xA
 
-# 通过环境变量 WIPE_TEST_MODE=1 触发测试模式（绝对安全，不删除任何文件）
-if ($env:WIPE_TEST_MODE -eq "1") {
-    $script:TestMode = $true
-    Write-Host "[TEST MODE ENABLED] 不会实际删除任何文件，仅扫描和报告" -ForegroundColor Magenta
-} else {
-    # 实际清理模式：检查管理员权限
-    $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-    if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Write-Host "[ERROR] 实际清理模式需要管理员权限。请右键 PowerShell -> 以管理员身份运行" -ForegroundColor Red
-        Write-Host "[HINT] 如需仅测试扫描（不删除），请设置环境变量：`$env:WIPE_TEST_MODE='1'" -ForegroundColor Yellow
-        exit 1
+# ========== 全局状态（dot-source 时也会初始化，保证纯函数/辅助函数可被测试）==========
+$script:LogFile = $null
+$script:LogPathOverride = $LogPath
+$script:ErrorRecords = @()
+$script:Stats = @{ Deleted = 0; Planned = 0; Failed = 0; Skipped = 0; ProcessesKilled = 0; LinksSkipped = 0 }
+$script:ModuleStats = @{}
+$script:OpCounter = 0
+$script:TestMode = $false
+$script:IsAdministrator = $false
+$script:CurrentUserSid = $null
+$script:TranscriptActive = $false
+$script:Options = @{
+    AllUsers           = [bool]$AllUsers
+    IncludeOtherDrives = [bool]$IncludeOtherDrives
+    IncludeRemovable   = [bool]$IncludeRemovable
+    SystemWide         = [bool]$SystemWide
+    SecureErase        = [bool]$SecureErase
+    IncludeVss         = [bool]$IncludeVss
+    NonInteractive     = [bool]$NonInteractive
+    AutoConfirm        = [bool]$Yes
+}
+$script:AllowedPathRoots = @()
+$script:DisabledMachineRoots = @()
+
+# ============================================================
+# 纯函数区（无副作用，可被 Pester 直接测试）
+# ============================================================
+
+# 解析 WIPE_TEST_MODE 取值：1/true/yes/on（大小写与首尾空格不敏感）→ 开启
+# 空值 → 未开启（无警告）；其他取值 → 未开启 + 明确警告（fail-safe，绝不静默走真实删除）
+function Resolve-WipeTestMode {
+    param(
+        [string]$EnvironmentValue,
+        [switch]$ForceTestMode
+    )
+    $result = [pscustomobject]@{
+        Enabled = $false
+        Warning = $null
+    }
+    if ($ForceTestMode) {
+        $result.Enabled = $true
+        return $result
+    }
+    if ([string]::IsNullOrWhiteSpace($EnvironmentValue)) {
+        return $result
+    }
+    $normalized = $EnvironmentValue.Trim().ToLowerInvariant()
+    if (@('1', 'true', 'yes', 'on') -contains $normalized) {
+        $result.Enabled = $true
+        return $result
+    }
+    $result.Warning = "WIPE_TEST_MODE='$EnvironmentValue' 未被识别（仅接受 1/true/yes/on），已按未开启处理：本次将进入真实清理流程，请确认这是你想要的结果"
+    return $result
+}
+
+# 构造本次运行的选项集合（纯函数，便于测试）
+function New-WipeOptions {
+    param(
+        [switch]$AllUsers,
+        [switch]$IncludeOtherDrives,
+        [switch]$IncludeRemovable,
+        [switch]$SystemWide,
+        [switch]$SecureErase,
+        [switch]$IncludeVss,
+        [switch]$NonInteractive,
+        [switch]$Yes,
+        [bool]$TestModeEnabled = $false
+    )
+    return @{
+        AllUsers           = [bool]$AllUsers
+        IncludeOtherDrives = [bool]$IncludeOtherDrives
+        IncludeRemovable   = [bool]$IncludeRemovable
+        SystemWide         = [bool]$SystemWide
+        SecureErase        = [bool]$SecureErase
+        IncludeVss         = [bool]$IncludeVss
+        NonInteractive     = [bool]$NonInteractive
+        AutoConfirm        = [bool]$Yes
+        # 测试模式下一律不终止进程
+        AllowProcessStop   = -not $TestModeEnabled
     }
 }
 
-# Ctrl+C 中断时尽力关闭日志（注：ConsoleHost 会先拦截 Ctrl+C，CancelKeyPress 不一定触发，仅作为兜底）
-$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
-    try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
-} -SupportEvent
-$null = Register-ObjectEvent -InputObject ([System.Console]) -EventName CancelKeyPress -Action {
-    try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
-} -SupportEvent -ErrorAction SilentlyContinue
+# 退出码契约：0=全部成功 / 2=存在失败项 / 3=用户取消或非交互未确认 / 4=前置检查失败
+function Get-WipeExitCode {
+    param(
+        [int]$Failed = 0,
+        [switch]$Cancelled,
+        [switch]$PrerequisiteFailed
+    )
+    if ($PrerequisiteFailed) { return 4 }
+    if ($Cancelled) { return 3 }
+    if ($Failed -gt 0) { return 2 }
+    return 0
+}
+
+# 把路径规范化为绝对路径字符串；相对路径 / 通配符 / 上跳 / 非法字符一律返回 $null
+function Get-NormalizedTargetPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $p = $Path.Trim().Replace('/', '\')
+    if ($p -match '[*?]') { return $null }
+    $isUnc = $p.StartsWith('\\')
+    if (-not $isUnc -and $p -notmatch '^[A-Za-z]:\\') { return $null }
+    $segments = @($p -split '\\' | Where-Object { $_ -ne '' })
+    if ($isUnc) {
+        if ($segments.Count -lt 2) { return $null }
+        $head = '\\' + $segments[0] + '\' + $segments[1]
+        $tail = @()
+        if ($segments.Count -gt 2) { $tail = $segments[2..($segments.Count - 1)] }
+    } else {
+        $head = $segments[0].ToUpperInvariant() + '\'
+        $tail = @()
+        if ($segments.Count -gt 1) { $tail = $segments[1..($segments.Count - 1)] }
+    }
+    $clean = @()
+    foreach ($seg in $tail) {
+        if ($seg -eq '.') { continue }
+        if ($seg -eq '..') { return $null }
+        $clean += $seg
+    }
+    if ($clean.Count -eq 0) { return $head }
+    if ($isUnc) { return $head + '\' + ($clean -join '\') }
+    return $head + ($clean -join '\')
+}
+
+# 路径层级（盘符根 / UNC 共享根为 0）
+function Get-TargetPathDepth {
+    param([string]$FullPath)
+    if ([string]::IsNullOrWhiteSpace($FullPath)) { return -1 }
+    if ($FullPath -match '^[A-Za-z]:\\?$') { return 0 }
+    if ($FullPath.StartsWith('\\')) {
+        $parts = @($FullPath.Substring(2) -split '\\' | Where-Object { $_ -ne '' })
+        if ($parts.Count -le 2) { return 0 }
+        return $parts.Count - 2
+    }
+    if ($FullPath -match '^[A-Za-z]:\\') {
+        $parts = @($FullPath.Substring(3) -split '\\' | Where-Object { $_ -ne '' })
+        return $parts.Count
+    }
+    return -1
+}
+
+# 判断路径是否位于某个根之下（不含根本身）
+function Test-PathUnderRoot {
+    param(
+        [string]$FullPath,
+        [string]$Root
+    )
+    $normalizedRoot = Get-NormalizedTargetPath -Path $Root
+    if (-not $normalizedRoot) { return $false }
+    if (-not $normalizedRoot.EndsWith('\')) { $normalizedRoot += '\' }
+    if ($FullPath.Length -le $normalizedRoot.Length) { return $false }
+    return $FullPath.StartsWith($normalizedRoot, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# 是否为盘符根 / UNC 共享根
+function Test-IsPathRoot {
+    param([string]$FullPath)
+    return ((Get-TargetPathDepth -FullPath $FullPath) -eq 0)
+}
+
+# 文件系统路径边界断言（纯函数）
+# 返回 @{ Allowed; Reason; Message; FullPath }
+function Test-TargetPathAllowed {
+    param(
+        [string]$Path,
+        [string[]]$AllowedRoots = @(),
+        [string[]]$MachineRoots = @(),
+        [int]$MinDepth = 2,
+        [string]$SystemRoot = $env:SystemRoot
+    )
+    $verdict = [pscustomobject]@{
+        Allowed  = $false
+        Reason   = 'Invalid'
+        Message  = ''
+        FullPath = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $verdict.Message = '空路径'
+        return $verdict
+    }
+    if ($Path.Trim() -match '[*?]') {
+        $verdict.Message = '包含通配符'
+        return $verdict
+    }
+    if ($Path.Trim() -match '^\\[^\\]') {
+        $verdict.Message = '环境变量展开失败（路径以单个反斜杠开头）'
+        return $verdict
+    }
+    $full = Get-NormalizedTargetPath -Path $Path
+    if (-not $full) {
+        $verdict.Message = '不是绝对路径、包含上跳（..）或非法字符'
+        return $verdict
+    }
+    $verdict.FullPath = $full
+    if ((Get-TargetPathDepth -FullPath $full) -lt $MinDepth) {
+        $verdict.Message = "路径层级过浅（可能是盘符根）"
+        return $verdict
+    }
+    # 系统目录拒绝：Windows 目录整体拒绝
+    if ($full -match '^[A-Za-z]:\\Windows(\\|$)') {
+        $verdict.Message = '位于 Windows 系统目录'
+        return $verdict
+    }
+    if ($SystemRoot) {
+        $sysRoot = Get-NormalizedTargetPath -Path $SystemRoot
+        if ($sysRoot) {
+            if ($full -eq $sysRoot -or (Test-PathUnderRoot -FullPath $full -Root $sysRoot)) {
+                $verdict.Message = '位于 Windows 系统目录'
+                return $verdict
+            }
+        }
+    }
+    # 回收站：仅允许 <盘符>:\$Recycle.Bin\<子项>
+    if ($full -match '^[A-Za-z]:\\\$Recycle\.Bin\\') {
+        $verdict.Allowed = $true
+        $verdict.Reason = 'Allowed'
+        return $verdict
+    }
+    # 机器级根（未开启 -SystemWide 时应被跳过，而不是报非法）
+    foreach ($machineRoot in $MachineRoots) {
+        if (-not $machineRoot) { continue }
+        if (Test-PathUnderRoot -FullPath $full -Root $machineRoot) {
+            $verdict.Reason = 'Scope:SystemWide'
+            $verdict.Message = '机器级目录（需 -SystemWide）'
+            return $verdict
+        }
+    }
+    # 白名单根
+    foreach ($root in $AllowedRoots) {
+        if (-not $root) { continue }
+        if ($full -eq (Get-NormalizedTargetPath -Path $root)) {
+            $verdict.Reason = 'Invalid'
+            $verdict.Message = '不能删除作用域根目录本身'
+            return $verdict
+        }
+        if (Test-PathUnderRoot -FullPath $full -Root $root) {
+            $verdict.Allowed = $true
+            $verdict.Reason = 'Allowed'
+            return $verdict
+        }
+    }
+    $verdict.Reason = 'Scope:OutOfScope'
+    $verdict.Message = '超出默认作用域（其他磁盘需 -IncludeOtherDrives，机器级需 -SystemWide）'
+    return $verdict
+}
+
+# 注册表路径边界断言（纯函数）
+# 默认仅 HKCU；其他 SID / HKU\.DEFAULT 需要 -AllUsers；HKLM 一律拒绝
+function Test-RegistryPathAllowed {
+    param(
+        [string]$Path,
+        [switch]$AllUsers,
+        [string]$CurrentUserSid
+    )
+    $verdict = [pscustomobject]@{
+        Allowed  = $false
+        Reason   = 'Invalid'
+        Message  = ''
+        FullPath = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $verdict.Message = '空路径'
+        return $verdict
+    }
+    $p = $Path.Trim()
+    if ($p -match '[*?]') {
+        $verdict.Message = '包含通配符'
+        return $verdict
+    }
+    $verdict.FullPath = $p
+    if ($p -match '^(HKCU:|HKEY_CURRENT_USER|Registry::HKEY_CURRENT_USER|Microsoft\.PowerShell\.Core\\Registry::HKEY_CURRENT_USER)') {
+        $verdict.Allowed = $true
+        $verdict.Reason = 'Allowed'
+        return $verdict
+    }
+    if ($p -match '^(HKLM:|HKEY_LOCAL_MACHINE|Registry::HKEY_LOCAL_MACHINE)') {
+        $verdict.Message = 'HKLM 不在本工具作用域内'
+        return $verdict
+    }
+    if ($p -match '^(HKU[:\\]|HKEY_USERS|Registry::HKEY_USERS|Microsoft\.PowerShell\.Core\\Registry::HKEY_USERS)') {
+        $sid = $null
+        if ($p -match '(S-1-5-21-[0-9\-]+)') { $sid = $Matches[1] }
+        elseif ($p -match '(S-1-5-18)') { $sid = $Matches[1] }
+        elseif ($p -match '\.DEFAULT') { $sid = '.DEFAULT' }
+        if ($sid -and $CurrentUserSid -and ($sid -eq $CurrentUserSid)) {
+            $verdict.Allowed = $true
+            $verdict.Reason = 'Allowed'
+            return $verdict
+        }
+        if ($AllUsers) {
+            $verdict.Allowed = $true
+            $verdict.Reason = 'Allowed'
+            return $verdict
+        }
+        $verdict.Reason = 'Scope:AllUsers'
+        $verdict.Message = '其他用户 / 默认配置单元（需 -AllUsers）'
+        return $verdict
+    }
+    $verdict.Message = '不是受支持的注册表路径'
+    return $verdict
+}
+
+# ============================================================
+# 运行时辅助（有副作用）
+# ============================================================
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-CurrentUserSid {
+    try {
+        return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    } catch {
+        return $null
+    }
+}
+
+# 重置一次运行的全局状态（每次 Start 都重新初始化，避免重复运行串状态）
+function Initialize-WipeState {
+    param(
+        [hashtable]$Options,
+        [bool]$TestModeEnabled
+    )
+    $script:ErrorRecords = @()
+    $script:Stats = @{ Deleted = 0; Planned = 0; Failed = 0; Skipped = 0; ProcessesKilled = 0; LinksSkipped = 0 }
+    $script:ModuleStats = @{}
+    $script:OpCounter = 0
+    $script:TestMode = $TestModeEnabled
+    $script:Options = $Options
+    $script:TranscriptActive = $false
+    $script:IsAdministrator = Test-IsAdministrator
+    $script:CurrentUserSid = Get-CurrentUserSid
+
+    $roots = @()
+    foreach ($candidate in @($env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP)) {
+        if ($candidate) { $roots += $candidate }
+    }
+    $machineRoots = @()
+    foreach ($candidate in @($env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $candidate) { continue }
+        if ($Options.SystemWide) { $roots += $candidate } else { $machineRoots += $candidate }
+    }
+    if ($Options.IncludeOtherDrives) {
+        # 非系统盘：允许其下的用户自选目标（盘符根本身仍被 MinDepth 拦住）
+        $systemDrive = $env:SystemDrive
+        foreach ($letter in [char[]]'CDEFGHIJKLMNOPQRSTUVWXYZ') {
+            $driveRoot = "${letter}:\"
+            if ($systemDrive -and ($driveRoot -eq "$systemDrive\")) { continue }
+            $roots += $driveRoot
+        }
+    }
+    $script:AllowedPathRoots = $roots
+    $script:DisabledMachineRoots = $machineRoots
+
+    if ($script:LogPathOverride) {
+        $script:LogFile = $script:LogPathOverride
+    } else {
+        $script:LogFile = Join-Path $env:USERPROFILE ("Desktop\PersonalDataWipe_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    }
+}
 
 # ========== 辅助：错误收集 ==========
 function Add-ErrorItem {
@@ -74,53 +494,159 @@ function Write-ModuleHeader {
     Write-Host "============================================" -ForegroundColor Cyan
 }
 
-# ========== 辅助：进程关闭并等待 ==========
+# ========== 辅助：原生命令统一包装（复位并校验退出码）==========
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int[]]$SuccessExitCodes = @(0)
+    )
+    $global:LASTEXITCODE = 0
+    try {
+        $output = @(& $FilePath @Arguments 2>&1)
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Code = -1; Output = @("$($_.Exception.Message)") }
+    }
+    $code = $LASTEXITCODE
+    return [pscustomobject]@{
+        Ok     = ($SuccessExitCodes -contains $code)
+        Code   = $code
+        Output = $output
+    }
+}
+
+# ========== 辅助：进程关闭并等待（测试模式 / 安全开关保护）==========
 function Stop-ProcessAndWait {
     param(
         [string[]]$ProcessNames,
         [int]$TimeoutSeconds = 10,
         [int]$PollIntervalMs = 500
     )
+    if (-not $ProcessNames -or $ProcessNames.Count -eq 0) { return $true }
+    if ($script:TestMode) {
+        Write-Log "  [TEST] 将终止进程: $($ProcessNames -join ', ')（测试模式不执行）" -Level "Warning"
+        return $null
+    }
+    if (-not $script:Options.ContainsKey('AllowProcessStop') -or -not $script:Options.AllowProcessStop) {
+        # 未显式开启进程终止能力时保持只读
+        Write-Log "  [SKIP] 进程终止未启用: $($ProcessNames -join ', ')" -Level "Warning"
+        return $null
+    }
+    $running = @()
     foreach ($name in $ProcessNames) {
-        try { Stop-Process -Name $name -Force -ErrorAction SilentlyContinue } catch { }
+        if (Get-Process -Name $name -ErrorAction SilentlyContinue) { $running += $name }
+    }
+    if ($running.Count -eq 0) {
+        Write-Log "  进程未运行: $($ProcessNames -join ', ')" -Level "Info"
+        return $true
+    }
+    foreach ($name in $running) {
+        try {
+            Stop-Process -Name $name -Force -ErrorAction Stop
+            $script:Stats.ProcessesKilled++
+        } catch {
+            Write-Log "  终止进程失败: $name - $($_.Exception.Message)" -Level "Warning"
+        }
     }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        $stillRunning = $false
-        foreach ($name in $ProcessNames) {
-            if (Get-Process -Name $name -ErrorAction SilentlyContinue) {
-                $stillRunning = $true; break
-            }
+        $stillRunning = @()
+        foreach ($name in $running) {
+            if (Get-Process -Name $name -ErrorAction SilentlyContinue) { $stillRunning += $name }
         }
-        if (-not $stillRunning) { return $true }
+        if ($stillRunning.Count -eq 0) { return $true }
         Start-Sleep -Milliseconds $PollIntervalMs
     }
+    Write-Log "  [WARN] 进程在 ${TimeoutSeconds}s 内未退出: $($running -join ', ')，后续删除可能失败" -Level "Warning"
+    Add-ErrorItem -Stage "Process" -Message "进程未在 ${TimeoutSeconds}s 内退出: $($running -join ', ')"
     return $false
 }
 
-# ========== 辅助：安全删除路径（带重试） ==========
+# ========== 辅助：reparse point / junction 识别与"只删链接" ==========
+function Test-IsReparsePoint {
+    param($Item)
+    if (-not $Item) { return $false }
+    try {
+        return [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } catch {
+        return $false
+    }
+}
+
+# 只删除链接本身（不递归到目标），用于 junction / 符号链接
+function Remove-LinkOnly {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        [IO.Directory]::Delete($Path, $false)
+    } else {
+        [IO.File]::Delete($Path)
+    }
+}
+
+# ========== 辅助：安全删除路径（路径边界断言 + 重试 + junction 防护）==========
 function Remove-PathSafe {
     param(
         [string]$Path,
         [int]$Retries = 3,
-        [string]$Stage = "Unknown"
+        [string]$Stage = "Unknown",
+        [string[]]$AllowedRoots,
+        [string[]]$MachineRoots
     )
     # 空路径不递增 OpCounter，避免日志序号跳号
-    if (-not $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
         $script:Stats.Skipped++
         return $false
     }
+    if (-not $AllowedRoots) { $AllowedRoots = $script:AllowedPathRoots }
+    if (-not $MachineRoots) { $MachineRoots = $script:DisabledMachineRoots }
+    $verdict = Test-TargetPathAllowed -Path $Path -AllowedRoots $AllowedRoots -MachineRoots $MachineRoots
     $script:OpCounter++
     $opId = "[#{0,4:D4}]" -f $script:OpCounter
+    if (-not $verdict.Allowed) {
+        if ($verdict.Reason -like 'Scope:*') {
+            Write-Log "  $opId [SCOPE] $($verdict.Message): $Path" -Level "Warning"
+            $script:Stats.Skipped++
+        } else {
+            Write-Log "  $opId [REJECT] $($verdict.Message): $Path" -Level "Error"
+            Add-ErrorItem -Stage $Stage -Message "拒绝非法路径（$($verdict.Message)）: $Path"
+            $script:Stats.Failed++
+        }
+        return $false
+    }
+    $Path = $verdict.FullPath
     if (-not (Test-Path -LiteralPath $Path)) {
         Write-Log "  $opId [SKIP] 路径不存在: $Path" -Level "Info"
         $script:Stats.Skipped++
         return $false
     }
+    # reparse point / junction：只允许删除链接本身，绝不递归到链接目标
+    $item = $null
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop } catch { }
+    $isLink = Test-IsReparsePoint -Item $item
+    if ($isLink) {
+        if ($script:TestMode) {
+            Write-Log "  $opId [TEST][LINK] $Path（junction/符号链接，仅删链接本身）" -Level "Warning"
+            $script:Stats.Planned++
+            $script:Stats.LinksSkipped++
+            return $true
+        }
+        try {
+            Remove-LinkOnly -Path $Path
+            Write-Log "  $opId [LINK] $Path（仅删除链接，未递归目标）" -Level "Success"
+            $script:Stats.Deleted++
+            $script:Stats.LinksSkipped++
+            return $true
+        } catch {
+            Write-Log "  $opId [FAIL] 链接删除失败: $Path - $($_.Exception.Message)" -Level "Error"
+            Add-ErrorItem -Stage $Stage -Message "链接删除失败: $Path - $($_.Exception.Message)"
+            $script:Stats.Failed++
+            return $false
+        }
+    }
     # 测试模式：只报告不删除
     if ($script:TestMode) {
         Write-Log "  $opId [TEST][FOUND] $Path" -Level "Warning"
-        $script:Stats.Deleted++
+        $script:Stats.Planned++
         return $true
     }
     for ($i = 1; $i -le $Retries; $i++) {
@@ -131,7 +657,7 @@ function Remove-PathSafe {
             return $true
         } catch {
             if ($i -lt $Retries) {
-                Start-Sleep -Milliseconds 500
+                Start-Sleep -Milliseconds $script:DeleteRetryDelayMs
             } else {
                 Write-Log "  $opId [FAIL x$Retries] $Path - $($_.Exception.Message)" -Level "Error"
                 Add-ErrorItem -Stage $Stage -Message "删除失败: $Path - $($_.Exception.Message)"
@@ -140,22 +666,38 @@ function Remove-PathSafe {
             }
         }
     }
-    # 循环内每个分支都已 return，此处不可达，省略冗余 return
 }
 
 # ========== 辅助：清除注册表键 ==========
 function Remove-RegistryKey {
     param([string]$Path, [string]$Stage = "Unknown")
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $script:Stats.Skipped++
+        return
+    }
+    $verdict = Test-RegistryPathAllowed -Path $Path -AllUsers:$script:Options.AllUsers -CurrentUserSid $script:CurrentUserSid
     $script:OpCounter++
     $opId = "[#{0,4:D4}]" -f $script:OpCounter
-    if (-not (Test-Path $Path)) {
+    if (-not $verdict.Allowed) {
+        if ($verdict.Reason -like 'Scope:*') {
+            Write-Log "  $opId [SCOPE] $($verdict.Message): $Path" -Level "Warning"
+            $script:Stats.Skipped++
+        } else {
+            Write-Log "  $opId [REJECT] $($verdict.Message): $Path" -Level "Error"
+            Add-ErrorItem -Stage $Stage -Message "拒绝非法注册表路径（$($verdict.Message)）: $Path"
+            $script:Stats.Failed++
+        }
+        return
+    }
+    $Path = $verdict.FullPath
+    if (-not (Test-Path -LiteralPath $Path)) {
         Write-Log "  $opId [SKIP] 注册表不存在: $Path" -Level "Info"
         $script:Stats.Skipped++
         return
     }
     if ($script:TestMode) {
         Write-Log "  $opId [TEST][REGFOUND] $Path" -Level "Warning"
-        $script:Stats.Deleted++
+        $script:Stats.Planned++
         return
     }
     try {
@@ -172,8 +714,35 @@ function Remove-RegistryKey {
 # ========== 辅助：通配符删除（用于 ssfn* 等模式匹配）==========
 function Remove-PathWildcard {
     param([string]$Pattern, [string]$Stage = "Unknown")
+    if ([string]::IsNullOrWhiteSpace($Pattern)) {
+        $script:Stats.Skipped++
+        return
+    }
     $parent = Split-Path $Pattern -Parent
     $leaf = Split-Path $Pattern -Leaf
+    if (-not $parent -or -not $leaf -or $leaf -match '\\') {
+        $script:OpCounter++
+        $opId = "[#{0,4:D4}]" -f $script:OpCounter
+        Write-Log "  $opId [REJECT] 通配符模式非法: $Pattern" -Level "Error"
+        Add-ErrorItem -Stage $Stage -Message "通配符模式非法: $Pattern"
+        $script:Stats.Failed++
+        return
+    }
+    $parentVerdict = Test-TargetPathAllowed -Path $parent -AllowedRoots $script:AllowedPathRoots -MachineRoots $script:DisabledMachineRoots
+    if (-not $parentVerdict.Allowed) {
+        $script:OpCounter++
+        $opId = "[#{0,4:D4}]" -f $script:OpCounter
+        if ($parentVerdict.Reason -like 'Scope:*') {
+            Write-Log "  $opId [SCOPE] $($parentVerdict.Message): $parent" -Level "Warning"
+            $script:Stats.Skipped++
+        } else {
+            Write-Log "  $opId [REJECT] $($parentVerdict.Message): $parent" -Level "Error"
+            Add-ErrorItem -Stage $Stage -Message "通配符父目录非法（$($parentVerdict.Message)）: $parent"
+            $script:Stats.Failed++
+        }
+        return
+    }
+    $parent = $parentVerdict.FullPath
     if (-not (Test-Path -LiteralPath $parent)) {
         $script:OpCounter++
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
@@ -194,90 +763,68 @@ function Remove-PathWildcard {
     }
 }
 
-# ========== 启动操作日志 ==========
-try {
-    Start-Transcript -Path $script:LogFile -Force -ErrorAction Stop | Out-Null
-    $script:TranscriptActive = $true
-} catch {
-    Write-Log "日志启动失败（继续执行，但末尾不会输出日志路径）: $($_.Exception.Message)" -Level "Warning"
+# ========== 辅助：服务状态快照 / 恢复（M20.5）==========
+function Stop-ServiceTracked {
+    param([string[]]$Names)
+    $snapshots = @()
+    foreach ($name in $Names) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc) { continue }
+        $snapshots += [pscustomobject]@{
+            Name      = $name
+            Status    = $svc.Status
+            StartType = $svc.StartType
+        }
+        try {
+            Stop-Service -Name $name -Force -ErrorAction Stop
+            Write-Log "  已停止服务: $name"
+        } catch {
+            Write-Log "  [WARN] 停止服务失败: $name - $($_.Exception.Message)" -Level "Warning"
+            Add-ErrorItem -Stage "M20.5 Reg" -Message "停止服务 $name 失败: $($_.Exception.Message)"
+        }
+    }
+    return $snapshots
 }
 
-# ========== 主入口 ==========
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  PersonalDataWipe" -ForegroundColor Cyan
-Write-Host "  作者: Lendo527  |  版本: v6.0  |  日期: 2026-07-02" -ForegroundColor Gray
-if ($script:TestMode) {
-    Write-Host "  [TEST MODE] 仅扫描，不实际删除" -ForegroundColor Magenta
-}
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
-if (-not $script:TestMode) {
-    Write-Host "⚠️ 警告：本工具将彻底擦除本机所有个人使用记录与凭证" -ForegroundColor Red
-    Write-Host "⚠️ 操作不可逆，请确认已备份所有需要保留的资料" -ForegroundColor Red
-    Write-Host ""
-}
-
-# ========== 模块清单（按从简单到困难排序）==========
-$modules = @(
-    [PSCustomObject]@{ Id = "M01"; Name = "临时文件与缓存（Temp/ThumbCache）" }
-    [PSCustomObject]@{ Id = "M02"; Name = "回收站清空" }
-    [PSCustomObject]@{ Id = "M03"; Name = "系统使用痕迹（Recent/Jumplist/剪贴板）" }
-    [PSCustomObject]@{ Id = "M04"; Name = "命令行历史与 PROFILE（PSReadLine/CMD）" }
-    [PSCustomObject]@{ Id = "M05"; Name = "下载工具配置（IDM/迅雷/BT）" }
-    [PSCustomObject]@{ Id = "M06"; Name = "截图与搜索工具历史（Snipaste/ShareX/Everything）" }
-    [PSCustomObject]@{ Id = "M07"; Name = "浏览器数据（Edge/Chrome/Firefox 含密码）" }
-    [PSCustomObject]@{ Id = "M08"; Name = "通讯软件（QQ/微信/Telegram/Discord/钉钉/飞书）" }
-    [PSCustomObject]@{ Id = "M09"; Name = "邮件客户端（Thunderbird/Foxmail/网易邮箱大师）" }
-    [PSCustomObject]@{ Id = "M10"; Name = "网盘客户端（百度/坚果云/Dropbox/阿里）" }
-    [PSCustomObject]@{ Id = "M11"; Name = "远程会议与录屏（Zoom/Teams/腾讯会议/OBS）" }
-    [PSCustomObject]@{ Id = "M12"; Name = "笔记与知识库（Obsidian/Notion/印象/为知）" }
-    [PSCustomObject]@{ Id = "M13"; Name = "密码管理器（Sticky Password/1P/Bitwarden/KeePass）" }
-    [PSCustomObject]@{ Id = "M14"; Name = "数据库工具（Navicat/DBeaver/SSMS/MySQL WB）" }
-    [PSCustomObject]@{ Id = "M15"; Name = "远程连接（SSH/PuTTY/WinSCP/TeamViewer/FileZilla）" }
-    [PSCustomObject]@{ Id = "M16"; Name = "游戏与创意软件（Unity/Steam/Epic/Adobe/Figma）" }
-    [PSCustomObject]@{ Id = "M17"; Name = "网络隧道工具（OpenVPN/WG/Clash 等）" }
-    [PSCustomObject]@{ Id = "M18"; Name = "版本控制凭证（Git/SVN/Mercurial）" }
-    [PSCustomObject]@{ Id = "M19"; Name = "开发工具 token（VSCode/VS/Docker/Cloud/VM/Android/Rust/Helm/Terraform/Maven/Conda/Postman）" }
-    [PSCustomObject]@{ Id = "M20"; Name = "微软账户+凭据管理器+DPAPI+系统日志（终极）" }
-    [PSCustomObject]@{ Id = "M21"; Name = "WSL 发行版内个人数据（.ssh/.aws/git-credentials/history）" }
-)
-
-Write-Host "========== 清理步骤（共 $($modules.Count) 项，按从简单到困难顺序）==========" -ForegroundColor Cyan
-for ($i = 0; $i -lt $modules.Count; $i++) {
-    $num = "{0,2}" -f ($i + 1)
-    Write-Host "  $num. $($modules[$i].Id) - $($modules[$i].Name)" -ForegroundColor White
-}
-Write-Host ""
-Write-Host "📌 执行时会显示实时进度：[当前步/总步数] Mxx - 模块名 (XX%)" -ForegroundColor Cyan
-Write-Host "📌 每个操作显示序号：[#0001] [DEL/TEST/SKIP] 路径" -ForegroundColor Cyan
-Write-Host ""
-if ($script:TestMode) {
-    Write-Host "[TEST MODE] 跳过确认，直接开始扫描..." -ForegroundColor Magenta
-    $confirm = "Y"
-} else {
-    $confirm = Read-Host "确认执行以上全部清理？(Y/N)"
-}
-if ($confirm -ne "Y" -and $confirm -ne "y") {
-    Write-Log "已取消" -Level "Warning"
-    try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
-    pause
-    exit
+function Restore-ServiceState {
+    param($Snapshots)
+    foreach ($snap in @($Snapshots)) {
+        if (-not $snap) { continue }
+        if ($snap.Status -ne 'Running') {
+            Write-Log "  服务 $($snap.Name) 原本为 $($snap.Status)，保持原状态不启动" -Level "Info"
+            continue
+        }
+        try {
+            Start-Service -Name $snap.Name -ErrorAction Stop
+            Write-Log "  已恢复服务: $($snap.Name)"
+        } catch {
+            Write-Log "  [WARN] 恢复服务失败: $($snap.Name) - $($_.Exception.Message)" -Level "Error"
+            Add-ErrorItem -Stage "M20.5 Reg" -Message "恢复服务 $($snap.Name) 失败，请手工 Start-Service: $($_.Exception.Message)"
+        }
+    }
 }
 
-$selectedModules = $modules
-$totalSteps = $selectedModules.Count
+function Test-ServiceStopped {
+    param([string[]]$Names)
+    $notStopped = @()
+    foreach ($name in $Names) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') { $notStopped += $name }
+    }
+    return $notStopped
+}
+
 
 # ============================================================
 # 模块函数定义（按从简单到困难排序）
 # ============================================================
-
 # ---------- M01: 临时文件与缓存 ----------
 function Invoke-M01Temp {
     Write-Log "[M01] 清理临时文件与缓存..." "Step"
     # 清理 TEMP 与 INetCache 下的子项（Sort-Object -Unique 防止二者恰好相同时重复扫描）
     $tempPaths = @("$env:TEMP", "$env:LOCALAPPDATA\Microsoft\Windows\INetCache") | Sort-Object -Unique
     foreach ($tp in $tempPaths) {
-        if (Test-Path $tp) {
+        if ($tp -and (Test-Path -LiteralPath $tp)) {
             Get-ChildItem -LiteralPath $tp -Force -ErrorAction SilentlyContinue | ForEach-Object {
                 Remove-PathSafe -Path $_.FullName -Stage "M01 Temp"
             }
@@ -295,32 +842,47 @@ function Invoke-M02RecycleBin {
     Write-Log "[M02] 清空回收站..." "Step"
     $shell = $null
     try {
-        # 清空所有驱动器的回收站
+        # 当前用户回收站（Shell 命名空间只暴露当前用户的项）
         $shell = New-Object -ComObject Shell.Application
-        $recycleBins = $shell.Namespace(0xA)
+        $recycleBins = $shell.Namespace($script:RecycleBinNamespace)
         if ($recycleBins) {
             $items = @($recycleBins.Items())
             foreach ($item in $items) {
-                if ($script:TestMode) {
-                    Write-Log "  [TEST] 回收站项: $($item.Name)" -Level "Warning"
-                } else {
-                    try {
-                        Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
-                    } catch {
-                        Add-ErrorItem -Stage "M02 RecycleBin" -Message "COM 删除失败: $($item.Path) - $($_.Exception.Message)"
-                    }
-                }
+                Remove-PathSafe -Path $item.Path -Stage "M02 RecycleBin"
             }
         }
-        # 兜底：直接清空 $Recycle.Bin（本地磁盘 DriveType=3 与可移动磁盘 DriveType=2，跳过 desktop.ini 等系统保护文件）
-        Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=2 or DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object {
-            $rbPath = Join-Path $_.DeviceID '$Recycle.Bin'
-            if (Test-Path $rbPath) {
-                Get-ChildItem -LiteralPath $rbPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                    # 跳过 desktop.ini 等系统文件
-                    if ($_.Name -eq 'desktop.ini') { return }
-                    Remove-PathSafe -Path $_.FullName -Stage "M02 RecycleBin"
+        # 兜底：清理 $Recycle.Bin 下属于当前用户的 SID 目录（-AllUsers 时清理全部）
+        # 范围：系统盘默认；其他本地盘需 -IncludeOtherDrives；可移动盘需 -IncludeRemovable
+        $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=2 or DriveType=3" -ErrorAction SilentlyContinue)
+        foreach ($disk in $disks) {
+            $deviceId = $disk.DeviceID
+            if (-not $deviceId) { continue }
+            $isSystemDrive = ($env:SystemDrive -and ($deviceId -eq $env:SystemDrive))
+            if (-not $isSystemDrive) {
+                if ($disk.DriveType -eq 2 -and -not $script:Options.IncludeRemovable) {
+                    Write-Log "  [SCOPE] 跳过可移动盘回收站 $deviceId（需 -IncludeRemovable）" -Level "Warning"
+                    continue
                 }
+                if ($disk.DriveType -eq 3 -and -not $script:Options.IncludeOtherDrives) {
+                    Write-Log "  [SCOPE] 跳过非系统盘回收站 $deviceId（需 -IncludeOtherDrives）" -Level "Warning"
+                    continue
+                }
+            }
+            $rbPath = Join-Path $deviceId '$Recycle.Bin'
+            if (-not (Test-Path -LiteralPath $rbPath)) { continue }
+            $sidDirs = @()
+            if ($script:Options.AllUsers) {
+                $sidDirs = @(Get-ChildItem -LiteralPath $rbPath -Force -ErrorAction SilentlyContinue)
+            } elseif ($script:CurrentUserSid) {
+                $sidDirs = @(Get-ChildItem -LiteralPath $rbPath -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.PSChildName -eq $script:CurrentUserSid })
+            } else {
+                Write-Log "  [SKIP] 无法确定当前用户 SID，跳过 $rbPath" -Level "Warning"
+                $script:Stats.Skipped++
+            }
+            foreach ($sidDir in $sidDirs) {
+                if ($sidDir.PSChildName -eq 'desktop.ini') { continue }
+                Remove-PathSafe -Path $sidDir.FullName -Stage "M02 RecycleBin"
             }
         }
         if ($script:TestMode) {
@@ -457,7 +1019,7 @@ function Invoke-M07Browsers {
         @{ Name = "Vivaldi";Path = "$env:LOCALAPPDATA\Vivaldi\User Data";          Procs = @("vivaldi") }
     )
     foreach ($b in $browsers) {
-        if (Test-Path $b.Path) {
+        if (Test-Path -LiteralPath $b.Path) {
             Write-Log "  清理 $($b.Name)..." "Step"
             Stop-ProcessAndWait -ProcessNames $b.Procs -TimeoutSeconds 10 | Out-Null
             Remove-PathSafe -Path $b.Path -Stage "M07 $($b.Name)"
@@ -645,7 +1207,7 @@ function Invoke-M15Remote {
     Write-Log "[M15] 清理远程连接..." "Step"
     # OpenSSH
     $sshDir = "$env:USERPROFILE\.ssh"
-    if (Test-Path $sshDir) {
+    if (Test-Path -LiteralPath $sshDir) {
         Get-ChildItem -LiteralPath $sshDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
             Remove-PathSafe -Path $_.FullName -Stage "M15 SSH"
         }
@@ -694,9 +1256,22 @@ function Invoke-M16GameCreative {
     @("$env:APPDATA\Steam", "$env:LOCALAPPDATA\Steam") | ForEach-Object { Remove-PathSafe -Path $_ -Stage "M16 Steam" }
     $steamInstall = Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -ErrorAction SilentlyContinue
     if ($steamInstall -and $steamInstall.SteamPath) {
-        Remove-PathSafe -Path "$($steamInstall.SteamPath)\config" -Stage "M16 Steam"
-        Remove-PathSafe -Path "$($steamInstall.SteamPath)\steamapps\loginusers.vdf" -Stage "M16 Steam"
-        Remove-PathWildcard -Pattern "$($steamInstall.SteamPath)\ssfn*" -Stage "M16 Steam"
+        # SteamPath 来自 HKCU（普通用户可写），必须校验为绝对路径后再拼接，
+        # 否则相对路径会按 $PWD（管理员默认 C:\Windows\System32）解析，形成越权删除通道
+        $steamRoot = Get-NormalizedTargetPath -Path ([string]$steamInstall.SteamPath)
+        if (-not $steamRoot) {
+            Write-Log "  [REJECT] SteamPath 不是合法的绝对路径，已跳过: $($steamInstall.SteamPath)" -Level "Error"
+            Add-ErrorItem -Stage "M16 Steam" -Message "SteamPath 非法（非绝对路径/含 ..），已跳过: $($steamInstall.SteamPath)"
+            $script:Stats.Failed++
+        } elseif ((Get-TargetPathDepth -FullPath $steamRoot) -lt 1) {
+            Write-Log "  [REJECT] SteamPath 指向盘符根，已跳过: $steamRoot" -Level "Error"
+            Add-ErrorItem -Stage "M16 Steam" -Message "SteamPath 指向盘符根，已跳过: $steamRoot"
+            $script:Stats.Failed++
+        } else {
+            Remove-PathSafe -Path (Join-Path $steamRoot "config") -Stage "M16 Steam"
+            Remove-PathSafe -Path (Join-Path $steamRoot "steamapps\loginusers.vdf") -Stage "M16 Steam"
+            Remove-PathWildcard -Pattern (Join-Path $steamRoot "ssfn*") -Stage "M16 Steam"
+        }
     }
     # Epic
     Stop-ProcessAndWait -ProcessNames @("EpicGamesLauncher") -TimeoutSeconds 8 | Out-Null
@@ -892,20 +1467,35 @@ function Invoke-M20MicrosoftUltimate {
     Write-Log "[M20] 终极清理：微软账户+凭据+DPAPI+日志..." "Step"
     # 1. OneDrive
     Write-Log "[M20.1] 断开 OneDrive..." "Step"
-    if (Get-Process -Name "OneDrive" -ErrorAction SilentlyContinue) {
-        if (-not (Stop-ProcessAndWait -ProcessNames @("OneDrive", "OneDriveStandaloneUpdater", "FileCoAuth") -TimeoutSeconds 8)) {
-            Add-ErrorItem -Stage "M20.1 OneDrive" -Message "进程未在超时内退出"
+    if ($script:TestMode) {
+        if (Get-Process -Name "OneDrive" -ErrorAction SilentlyContinue) {
+            Write-Log "  [TEST] 将终止 OneDrive 相关进程（测试模式不执行）" -Level "Warning"
+        }
+    } elseif (Get-Process -Name "OneDrive" -ErrorAction SilentlyContinue) {
+        $oneDriveStopped = Stop-ProcessAndWait -ProcessNames @("OneDrive", "OneDriveStandaloneUpdater", "FileCoAuth") -TimeoutSeconds 8
+        if ($oneDriveStopped -eq $false) {
+            Add-ErrorItem -Stage "M20.1 OneDrive" -Message "进程未在超时内退出，后续删除可能失败"
         }
     }
     @("$env:USERPROFILE\OneDrive", "$env:LOCALAPPDATA\Microsoft\OneDrive\settings", "$env:APPDATA\Microsoft\OneDrive") | ForEach-Object { Remove-PathSafe -Path $_ -Stage "M20.1 OneDrive" }
     # 2. Office
     Write-Log "[M20.2] 清除 Office..." "Step"
     $officeProcs = @("WINWORD","EXCEL","POWERPNT","OUTLOOK","ONENOTE","MSACCESS","ONENOTEM")
-    $officeProcs | ForEach-Object {
-        Get-Process -Name $_ -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+    if ($script:TestMode) {
+        Write-Log "  [TEST] 将关闭 Office 进程: $($officeProcs -join ', ')（测试模式不执行 CloseMainWindow）" -Level "Warning"
+    } else {
+        $runningOffice = @()
+        foreach ($procName in $officeProcs) {
+            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+            if ($procs.Count -gt 0) {
+                $runningOffice += $procName
+                foreach ($proc in $procs) { $proc.CloseMainWindow() | Out-Null }
+            }
+        }
+        # 只在确实有 Office 进程时才等待
+        if ($runningOffice.Count -gt 0) { Start-Sleep -Seconds 2 }
+        Stop-ProcessAndWait -ProcessNames @("WINWORD","EXCEL","POWERPNT","OUTLOOK","ONENOTE","MSACCESS") -TimeoutSeconds 8 | Out-Null
     }
-    Start-Sleep -Seconds 2
-    Stop-ProcessAndWait -ProcessNames @("WINWORD","EXCEL","POWERPNT","OUTLOOK","ONENOTE","MSACCESS") -TimeoutSeconds 8 | Out-Null
     @("16.0", "15.0") | ForEach-Object { Remove-RegistryKey -Path "HKCU:\Software\Microsoft\Office\$_\Common\Identity" -Stage "M20.2 Office" }
     @("$env:LOCALAPPDATA\Microsoft\Office\16.0\Licensing", "$env:LOCALAPPDATA\Microsoft\Office\15.0\Licensing") | ForEach-Object { Remove-PathSafe -Path $_ -Stage "M20.2 Office" }
     # 3. AAD Broker
@@ -913,110 +1503,191 @@ function Invoke-M20MicrosoftUltimate {
     @("$env:LOCALAPPDATA\Packages\Microsoft.AAD.BrokerPlugin*", "$env:LOCALAPPDATA\Packages\Microsoft.AccountsControl*") | ForEach-Object {
         Get-Item -Path $_ -ErrorAction SilentlyContinue | ForEach-Object { Remove-PathSafe -Path $_.FullName -Stage "M20.3 AAD" }
     }
-    # 4. 预配应用
-    Write-Log "[M20.4] 重置预配应用..." "Step"
-    $userApps = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
-        # 含新版 Teams（MSTeams，无 Microsoft. 前缀）
-        $_.Name -match '^(Microsoft\.(AccountsControl|AAD\.BrokerPlugin|WindowsCommunicationsApps|WindowsStore|MicrosoftEdge|Office\.Hub|OneDriveSync|SkypeApp|Teams|YourPhone|Windows\.CloudExperienceHost)|MSTeams)'
+    # 4. 预配应用（严格仅当前用户；-AllUsers 会让其他账户永久丢包，明确阻止）
+    Write-Log "[M20.4] 重置预配应用（仅当前用户）..." "Step"
+    if ($script:Options.AllUsers) {
+        Write-Log "  [SKIP] 已阻止 Appx 的 -AllUsers 路径：Remove-AppxPackage -AllUsers 后无法为其他账户重新注册" -Level "Warning"
+        Add-ErrorItem -Stage "M20.4 Appx" -Message "已阻止 -AllUsers 的 Appx 重置（会破坏其他账户的包注册）"
+    }
+    $appxPattern = '^(Microsoft\.(AccountsControl|AAD\.BrokerPlugin|WindowsCommunicationsApps|WindowsStore|MicrosoftEdge|Office\.Hub|OneDriveSync|SkypeApp|Teams|YourPhone|Windows\.CloudExperienceHost)|MSTeams)'
+    $userApps = @()
+    try {
+        # 只枚举当前用户（不传 -AllUsers），与真实运行保持一致
+        $userApps = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $appxPattern })
+    } catch {
+        Add-ErrorItem -Stage "M20.4 Appx" -Message "枚举 Appx 失败: $($_.Exception.Message)"
+        $script:Stats.Failed++
+    }
+    if ($userApps.Count -eq 0) {
+        Write-Log "  当前用户无可重置的预配应用" -Level "Info"
     }
     foreach ($app in $userApps) {
+        $manifestPath = $null
+        if ($app.InstallLocation) { $manifestPath = Join-Path $app.InstallLocation "AppxManifest.xml" }
+        if (-not $manifestPath -or -not (Test-Path -LiteralPath $manifestPath)) {
+            Write-Log "  [SKIP] $($app.Name) 的 AppxManifest.xml 不可读，跳过重置" -Level "Info"
+            $script:Stats.Skipped++
+            continue
+        }
+        if ($script:TestMode) {
+            Write-Log "  [TEST] 将重置（当前用户）: $($app.Name)" -Level "Warning"
+            $script:Stats.Planned++
+            continue
+        }
         try {
-            $manifestPath = Join-Path $app.InstallLocation "AppxManifest.xml"
-            if (-not $app.InstallLocation -or -not (Test-Path $manifestPath)) { continue }
-            if ($script:TestMode) {
-                Write-Log "  [TEST] 将重置: $($app.Name)" -Level "Warning"
-            } else {
-                Remove-AppxPackage -Package $app.PackageFullName -AllUsers -ErrorAction SilentlyContinue
-                Add-AppxPackage -DisableDevelopmentMode -Register $manifestPath -ErrorAction SilentlyContinue
-                Write-Log "  已重置: $($app.Name)"
-            }
-        } catch { Add-ErrorItem -Stage "M20.4 Appx" -Message "$($app.Name): $($_.Exception.Message)" }
+            Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
+        } catch {
+            Write-Log "  [FAIL] 移除失败: $($app.Name) - $($_.Exception.Message)" -Level "Error"
+            Add-ErrorItem -Stage "M20.4 Appx" -Message "移除失败 $($app.Name): $($_.Exception.Message)"
+            $script:Stats.Failed++
+            continue
+        }
+        $registerError = $null
+        try {
+            Add-AppxPackage -DisableDevelopmentMode -Register $manifestPath -ErrorAction Stop
+        } catch {
+            $registerError = $_.Exception.Message
+        }
+        $verify = @(Get-AppxPackage -Name $app.Name -ErrorAction SilentlyContinue)
+        if ($verify.Count -gt 0) {
+            Write-Log "  已重置: $($app.Name)" -Level "Success"
+            $script:Stats.Deleted++
+        } else {
+            $msg = if ($registerError) { $registerError } else { "重新注册后仍未检测到该包" }
+            Write-Log "  [FAIL] 重置后校验失败: $($app.Name) - $msg" -Level "Error"
+            Add-ErrorItem -Stage "M20.4 Appx" -Message "重置后校验失败 $($app.Name): $msg"
+            $script:Stats.Failed++
+        }
     }
     # 5. 微软注册表（WAM 账户缓存）
     Write-Log "[M20.5] 清理微软账户注册表..." "Step"
     # WAM Token Broker 与 wlidsvc 服务会实时重建账户缓存，删除期间必须先停服务，否则删了也会被秒写回
     $wamServices = @("TokenBroker", "wlidsvc")
+    $serviceSnapshots = @()
+    $servicesStopped = $true
     if ($script:TestMode) {
-        Write-Log "  [TEST] 将停止服务: $($wamServices -join ', ') 并删除 IdentityStore/IdentityCRL/ProtectedStorage" -Level "Warning"
+        Write-Log "  [TEST] 将停止服务: $($wamServices -join ', ')（测试模式不执行）" -Level "Warning"
+        if (-not $script:IsAdministrator) {
+            Write-Log "  [TEST][NEEDS-ADMIN] 停止服务与写入 HKU 需要管理员权限，真实运行前请提权" -Level "Warning"
+        }
+        # 测试模式同样做只读枚举，保证测试目标集与真实运行一致
+        try {
+            $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue |
+                Where-Object { $_.PSChildName -match "^S-1-5-21-" })
+            if ($sidPaths.Count -eq 0) {
+                Write-Log "  [TEST] HKU 下未枚举到 S-1-5-21-* 配置单元（其他用户需已登录才加载）" -Level "Warning"
+            }
+            foreach ($sidPath in $sidPaths) {
+                $isCurrent = ($script:CurrentUserSid -and $sidPath.PSChildName -eq $script:CurrentUserSid)
+                if ($isCurrent) {
+                    Write-Log "  [TEST][REGFOUND] $($sidPath.PSPath)\Software\Microsoft\IdentityCRL（当前用户）" -Level "Warning"
+                } elseif ($script:Options.AllUsers) {
+                    Write-Log "  [TEST][REGFOUND] $($sidPath.PSPath)\Software\Microsoft\IdentityCRL" -Level "Warning"
+                } else {
+                    Write-Log "  [TEST][SCOPE] 其他用户 $($sidPath.PSChildName) 的 IdentityCRL（需 -AllUsers）" -Level "Warning"
+                }
+                $script:Stats.Planned++
+            }
+        } catch {
+            Add-ErrorItem -Stage "M20.5 Reg" -Message "测试模式枚举 HKU 失败: $($_.Exception.Message)"
+        }
     } else {
-        foreach ($svc in $wamServices) {
-            try {
-                Stop-Service -Name $svc -Force -ErrorAction Stop
-                Write-Log "  已停止服务: $svc"
-            } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "停止服务 $svc 失败: $($_.Exception.Message)" }
+        # 停服务前记录原始状态，finally 按快照恢复（原本已停止的服务不会被启动）
+        $serviceSnapshots = @(Stop-ServiceTracked -Names $wamServices)
+        if ($wamServices.Count -gt 0) { Start-Sleep -Milliseconds 800 }
+        $notStopped = @(Test-ServiceStopped -Names $wamServices)
+        if ($notStopped.Count -gt 0) {
+            $servicesStopped = $false
+            Write-Log "  [ERROR] 服务未停止: $($notStopped -join ', ')；WAM 会实时重建账户缓存，本次跳过相关注册表删除" -Level "Error"
+            Add-ErrorItem -Stage "M20.5 Reg" -Message "服务未停止，已跳过 IdentityCRL/IdentityStore/ProtectedStorage 删除: $($notStopped -join ', ')"
+            $script:Stats.Failed++
         }
     }
-    # 删除过程用 try/finally 包裹：即使中途异常或 Ctrl+C 中断，finally 也会重启 WAM 服务，避免系统登录功能遗留瘫痪
+    # 删除过程用 try/finally 包裹：异常时也会按快照恢复 WAM 服务，避免系统登录功能遗留瘫痪
     try {
-        # IdentityStore 含 Cache/Privileged 子键（账户列表缓存）；ProtectedStorage 为账户映射；IdentityCRL 为登录态
-        @(
-            "HKCU:\Software\Microsoft\IdentityCRL",
-            "HKCU:\Software\Microsoft\IdentityStore",
-            "HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage"
-        ) | ForEach-Object { Remove-RegistryKey -Path $_ -Stage "M20.5 Reg" }
-        # IE Main\Identity 通常是 DWORD 值而非子键，Test-Path 对值返回 false 会静默跳过，需用 Remove-ItemProperty
-        $ieMainPath = "HKCU:\Software\Microsoft\Internet Explorer\Main"
-        if (Test-Path $ieMainPath) {
-            if ($script:TestMode) {
-                if (Get-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction SilentlyContinue) {
-                    Write-Log "  [TEST][REGVAL] $ieMainPath\Identity" -Level "Warning"
-                    $script:Stats.Deleted++
-                } else {
-                    $script:Stats.Skipped++
-                }
-            } else {
+        if (-not $script:TestMode -and -not $servicesStopped) {
+            Write-Log "  [SKIP] 服务未停止，跳过 M20.5 注册表删除（避免假成功）" -Level "Warning"
+        } elseif (-not $script:TestMode) {
+            # IdentityStore 含 Cache/Privileged 子键（账户列表缓存）；ProtectedStorage 为账户映射；IdentityCRL 为登录态
+            @(
+                "HKCU:\Software\Microsoft\IdentityCRL",
+                "HKCU:\Software\Microsoft\IdentityStore",
+                "HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage"
+            ) | ForEach-Object { Remove-RegistryKey -Path $_ -Stage "M20.5 Reg" }
+            # IE Main\Identity 通常是 DWORD 值而非子键，Test-Path 对值返回 false 会静默跳过，需用 Remove-ItemProperty
+            $ieMainPath = "HKCU:\Software\Microsoft\Internet Explorer\Main"
+            if (Test-Path -LiteralPath $ieMainPath) {
                 try {
                     Remove-ItemProperty -Path $ieMainPath -Name "Identity" -ErrorAction Stop
-                    Write-Log "  [#regval] [REGDELVAL] $ieMainPath\Identity" -Level "Success"
+                    Write-Log "  [REGDELVAL] $ieMainPath\Identity" -Level "Success"
                     $script:Stats.Deleted++
                 } catch {
                     Write-Log "  [REGVALSKIP] $ieMainPath\Identity 不存在或无法删除" -Level "Info"
                     $script:Stats.Skipped++
                 }
             }
-        }
-        if (-not $script:TestMode) {
-            # reg.exe 是原生程序，失败时设 $LASTEXITCODE 而非抛异常，需检查退出码
-            reg delete "HKU\.DEFAULT\Software\Microsoft\IdentityCRL" /f 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
-                # 退出码 1 通常表示键不存在，属正常情况；其他码记为错误
-                Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $LASTEXITCODE"
+            # HKU\.DEFAULT 属于机器级默认配置单元，默认不处理
+            if ($script:Options.AllUsers) {
+                $regResult = Invoke-NativeCommand -FilePath "reg.exe" -Arguments @("delete", "HKU\.DEFAULT\Software\Microsoft\IdentityCRL", "/f") -SuccessExitCodes @(0, 1)
+                if ($regResult.Ok) {
+                    if ($regResult.Code -eq 0) { Write-Log "  [REGDEL] HKU\.DEFAULT\Software\Microsoft\IdentityCRL" -Level "Success" }
+                } else {
+                    Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $($regResult.Code)"
+                    $script:Stats.Failed++
+                }
+            } else {
+                Write-Log "  [SCOPE] 跳过 HKU\.DEFAULT 的 IdentityCRL（需 -AllUsers）" -Level "Warning"
             }
             try {
-                $sidPaths = Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^S-1-5-21-" }
+                $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.PSChildName -match "^S-1-5-21-" })
                 foreach ($sidPath in $sidPaths) {
                     $identityCRLPath = Join-Path $sidPath.PSPath "Software\Microsoft\IdentityCRL"
-                    # 统一走 Remove-PathSafe 以进入统计与日志（Remove-Item -LiteralPath 支持 HKU 下的注册表路径）
-                    Remove-PathSafe -Path $identityCRLPath -Stage "M20.5 HKU"
+                    if ($script:CurrentUserSid -and $sidPath.PSChildName -eq $script:CurrentUserSid) {
+                        Remove-RegistryKey -Path $identityCRLPath -Stage "M20.5 HKU"
+                    } elseif ($script:Options.AllUsers) {
+                        Remove-RegistryKey -Path $identityCRLPath -Stage "M20.5 HKU"
+                    } else {
+                        Write-Log "  [SCOPE] 跳过其他用户 IdentityCRL（需 -AllUsers）: $($sidPath.PSChildName)" -Level "Warning"
+                        $script:Stats.Skipped++
+                    }
                 }
             } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU 清理: $($_.Exception.Message)" }
-        } else {
-            Write-Log "  [TEST] 将清理 HKU IdentityCRL" -Level "Warning"
         }
     } finally {
-        # 删完重启 WAM 服务（否则 Edge/Office 等无法登录新账户）；finally 保证异常/中断时也会执行
-        if (-not $script:TestMode) {
-            foreach ($svc in $wamServices) {
-                try {
-                    Start-Service -Name $svc -ErrorAction Stop
-                    Write-Log "  已启动服务: $svc"
-                } catch { Add-ErrorItem -Stage "M20.5 Reg" -Message "启动服务 $svc 失败: $($_.Exception.Message)" }
-            }
+        if (-not $script:TestMode -and $serviceSnapshots.Count -gt 0) {
+            Restore-ServiceState -Snapshots $serviceSnapshots
         }
     }
     # 6. 凭据管理器全清
     Write-Log "[M20.6] 清空凭据管理器..." "Step"
+    # cmdkey.exe 是原生程序：统一经 Invoke-NativeCommand 复位并校验退出码
+    $credListResult = Invoke-NativeCommand -FilePath "cmdkey.exe" -Arguments @("/list")
+    $credTargets = @()
+    foreach ($line in @($credListResult.Output)) {
+        $text = "$line"
+        if ($text -match '^\s*(Target|目标)\s*:\s*(.+)$') {
+            $target = $Matches[2].Trim()
+            if ($target) { $credTargets += $target }
+        }
+    }
+    if ($credTargets.Count -eq 0) {
+        Write-Log "  未解析到凭据条目（若系统语言非中英文，请人工核对 cmdkey /list）" -Level "Warning"
+        $script:Stats.Skipped++
+    }
     if ($script:TestMode) {
-        $credList = cmdkey /list 2>$null
-        # 用 @() 包裹防止 $credList 为 null 时 .Count 异常
-        $credCount = @($credList | Select-String '^\s*(Target|目标)\s*:\s*(.+)$').Count
-        Write-Log "  [TEST] 将清空凭据管理器（约 $credCount 条）" -Level "Warning"
+        Write-Log "  [TEST] 将清空凭据管理器（约 $($credTargets.Count) 条，测试模式不执行删除）" -Level "Warning"
+        $script:Stats.Planned += $credTargets.Count
     } else {
-        cmdkey /list 2>$null | ForEach-Object {
-            if ($_ -match '^\s*(Target|目标)\s*:\s*(.+)$') {
-                $target = $Matches[2].Trim()
-                # target 可能含空格（如 TERMSRV:host），需用引号包裹避免被解析为多个参数
-                if ($target) { cmdkey "/delete:$target" 2>$null; Write-Log "  已删除凭据: $target"; $script:Stats.Deleted++ }
+        foreach ($target in $credTargets) {
+            $deleteResult = Invoke-NativeCommand -FilePath "cmdkey.exe" -Arguments @("/delete:$target")
+            if ($deleteResult.Ok) {
+                Write-Log "  已删除凭据: $target"
+                $script:Stats.Deleted++
+            } else {
+                Write-Log "  [FAIL] 凭据删除失败: $target（退出码 $($deleteResult.Code)）" -Level "Error"
+                Add-ErrorItem -Stage "M20.6 Cred" -Message "cmdkey /delete 失败: $target（退出码 $($deleteResult.Code)）"
+                $script:Stats.Failed++
             }
         }
     }
@@ -1035,12 +1706,15 @@ function Invoke-M20MicrosoftUltimate {
             Write-Log "  PasswordVault 无凭据"
         }
     } catch { Write-Log "  PasswordVault 不可用，跳过: $($_.Exception.Message)" -Level "Warning" }
-    # 7. DPAPI Master Key
-    Write-Log "[M20.7] 删除 DPAPI Master Key..." "Step"
+    # 7. DPAPI Master Key（仅当前用户 SID 的容器，保留 S-1-5-18 等其他容器）
+    Write-Log "[M20.7] 删除当前用户 DPAPI Master Key..." "Step"
     $protectPath = "$env:APPDATA\Microsoft\Protect"
-    if (Test-Path $protectPath) {
-        Get-ChildItem -LiteralPath $protectPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-PathSafe -Path $_.FullName -Stage "M20.7 DPAPI"
+    if (Test-Path -LiteralPath $protectPath) {
+        if ($script:CurrentUserSid) {
+            Remove-PathSafe -Path (Join-Path $protectPath $script:CurrentUserSid) -Stage "M20.7 DPAPI"
+        } else {
+            Write-Log "  [SKIP] 无法确定当前用户 SID，跳过 DPAPI 主密钥删除" -Level "Warning"
+            $script:Stats.Skipped++
         }
     }
     Remove-PathSafe -Path "$env:LOCALAPPDATA\Microsoft\Credentials" -Stage "M20.7 CredRoam"
@@ -1052,7 +1726,7 @@ function Invoke-M20MicrosoftUltimate {
     # NGC
     try {
         $ngcPath = "$env:LOCALAPPDATA\Microsoft\Ngc"
-        if (Test-Path $ngcPath) {
+        if (Test-Path -LiteralPath $ngcPath) {
             if ($script:TestMode) {
                 Write-Log "  [TEST] 将停止 NgcSvc 并删除 NGC 容器" -Level "Warning"
             } else {
@@ -1065,32 +1739,43 @@ function Invoke-M20MicrosoftUltimate {
             }
         }
     } catch { Add-ErrorItem -Stage "M20.7 NGC" -Message $_.Exception.Message }
-    # 8. 系统事件日志
-    Write-Log "[M20.8] 清空系统事件日志..." "Step"
+    # 8. 系统事件日志（清除动作本身会写入 1102/104 事件，属已知限制）
+    Write-Log "[M20.8] 清理系统事件日志..." "Step"
     if ($script:TestMode) {
-        Write-Log "  [TEST] 将清空系统事件日志" -Level "Warning"
+        Write-Log "  [TEST] 将清理系统事件日志（测试模式不执行）" -Level "Warning"
+        if (-not $script:IsAdministrator) {
+            Write-Log "  [TEST][NEEDS-ADMIN] 清理事件日志需要管理员权限" -Level "Warning"
+        }
+        $script:Stats.Planned++
         Write-Log "[M20] 完成" "Success"
         return
     }
     $logs = @("Application", "Security", "System", "Setup", "ForwardedEvents", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational", "Windows PowerShell")
     foreach ($logName in $logs) {
-        # WevtUtil 是原生程序，失败时设 $LASTEXITCODE 而非抛异常，需检查退出码而非依赖 catch
-        WevtUtil cl "$logName" 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        # WevtUtil 是原生程序：Invoke-NativeCommand 会先复位再读取 $LASTEXITCODE
+        $clearResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("cl", $logName)
+        if ($clearResult.Ok) {
             Write-Log "  已清空 $logName"
         } else {
-            Add-ErrorItem -Stage "M20.8 EventLog" -Message "$logName : WevtUtil 退出码 $LASTEXITCODE"
+            Add-ErrorItem -Stage "M20.8 EventLog" -Message "$logName : wevtutil 退出码 $($clearResult.Code)"
+            $script:Stats.Failed++
         }
     }
     # 额外枚举（限制数量避免耗时过长）
     try {
-        $extraLogs = wevtutil el 2>$null | Where-Object { $_ -match "^(Microsoft-Windows|Security|System|Application)" -and $_ -notmatch "/Debug$" }
+        $listResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("el")
+        $extraLogs = @($listResult.Output | Where-Object {
+            "$_" -match "^(Microsoft-Windows|Security|System|Application)" -and "$_" -notmatch "/Debug$"
+        })
         $cleared = 0
         $maxExtra = 200
         foreach ($log in $extraLogs) {
-            if ($cleared -ge $maxExtra) { Write-Log "  达到上限 $maxExtra，停止额外清理" -Level "Warning"; break }
-            WevtUtil cl "$log" 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { $cleared++ }
+            if ($cleared -ge $maxExtra) {
+                Write-Log "  达到上限 $maxExtra，停止额外清理（未清理的日志未记录）" -Level "Warning"
+                break
+            }
+            $extraResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("cl", "$log")
+            if ($extraResult.Ok) { $cleared++ }
         }
         Write-Log "  额外清理 $cleared 个运营日志"
     } catch { Add-ErrorItem -Stage "M20.8 ExtraLogs" -Message $_.Exception.Message }
@@ -1107,18 +1792,29 @@ function Invoke-M21WSL {
         $script:Stats.Skipped++
         return
     }
-    # 枚举所有发行版（wsl 输出为 UTF-16LE，PowerShell 读取时会有 null 字符）
+    # 枚举发行版：优先读注册表（只读，不启动发行版）
     $distros = @()
+    $lxssRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
     try {
-        $rawOutput = & wsl.exe --list --quiet 2>$null
-        if ($rawOutput) {
-            $distros = $rawOutput | ForEach-Object {
-                # 去除 UTF-16 双字节空字符和 BOM
-                $clean = $_ -replace "`0", '' -replace "\uFEFF", ''
-                $clean.Trim()
-            } | Where-Object { $_ -and $_.Length -gt 0 -and $_ -notmatch 'distribution|发行版' }
+        if (Test-Path -LiteralPath $lxssRoot) {
+            $distros = @(Get-ChildItem -LiteralPath $lxssRoot -ErrorAction SilentlyContinue | ForEach-Object {
+                $props = Get-ItemProperty -LiteralPath $_.PSPath -Name "DistributionName" -ErrorAction SilentlyContinue
+                if ($props) { $props.DistributionName }
+            } | Where-Object { $_ })
         }
-    } catch { Add-ErrorItem -Stage "M21" -Message "枚举 WSL 失败: $($_.Exception.Message)" }
+    } catch { }
+    if ($distros.Count -eq 0) {
+        # 回退：解析 wsl --list --quiet（UTF-16LE 输出，含 NUL 字符）
+        $listResult = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--list", "--quiet")
+        if ($listResult.Ok) {
+            $distros = @($listResult.Output | ForEach-Object {
+                ($_ -replace "`0", '' -replace "\uFEFF", '').Trim()
+            } | Where-Object { $_ -and $_.Length -gt 0 -and $_ -notmatch '^(NAME|名称)' -and $_ -notmatch 'distribution|发行版' })
+        } else {
+            Add-ErrorItem -Stage "M21" -Message "枚举 WSL 发行版失败（wsl --list 退出码 $($listResult.Code)）"
+            $script:Stats.Failed++
+        }
+    }
 
     if ($distros.Count -eq 0) {
         Write-Log "  无 WSL 发行版，跳过"
@@ -1147,45 +1843,65 @@ function Invoke-M21WSL {
 
     foreach ($distro in $distros) {
         Write-Log "  清理发行版: $distro" "Step"
+        if ($script:TestMode) {
+            # 测试模式不调用 wsl（会启动发行版），只输出计划
+            foreach ($t in $targets) {
+                Write-Log "    [TEST] 将删除: ~/$t" -Level "Warning"
+                $script:Stats.Planned++
+            }
+            Write-Log "    [TEST] 将清理 git 全局凭证配置" -Level "Warning"
+            continue
+        }
         foreach ($t in $targets) {
-            try {
-                # 先检查是否存在
-                $checkResult = wsl.exe -d $distro -- bash -c "if [ -e ~/$t ]; then echo EXISTS; fi" 2>$null
-                if ($checkResult -match "EXISTS") {
-                    if ($script:TestMode) {
-                        Write-Log "    [TEST] 将删除: ~/$t" -Level "Warning"
-                        $script:Stats.Deleted++
-                    } else {
-                        wsl.exe -d $distro -- bash -c "rm -rf ~/$t" 2>$null
-                        Write-Log "    已删除: ~/$t"
-                        $script:Stats.Deleted++
-                    }
-                } else {
-                    Write-Log "    [SKIP] 不存在: ~/$t" -Level "Info"
-                    $script:Stats.Skipped++
-                }
-            } catch {
-                Add-ErrorItem -Stage "M21 $distro" -Message "$t : $($_.Exception.Message)"
+            $probe = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("-d", $distro, "--", "bash", "-c", "if [ -e ~/$t ]; then echo EXISTS; fi")
+            $probeText = (@($probe.Output) -join "`n")
+            if (-not $probe.Ok) {
+                Write-Log "    [FAIL] 探测失败: ~/$t（退出码 $($probe.Code)；可能无 bash 或发行版不可用）" -Level "Error"
+                Add-ErrorItem -Stage "M21 $distro" -Message "探测 $t 失败，退出码 $($probe.Code)"
                 $script:Stats.Failed++
+                continue
+            }
+            if ($probeText -match "EXISTS") {
+                $rmResult = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("-d", $distro, "--", "bash", "-c", "rm -rf ~/$t")
+                if (-not $rmResult.Ok) {
+                    Write-Log "    [FAIL] 删除失败: ~/$t（退出码 $($rmResult.Code)）" -Level "Error"
+                    Add-ErrorItem -Stage "M21 $distro" -Message "删除 $t 失败，退出码 $($rmResult.Code)"
+                    $script:Stats.Failed++
+                    continue
+                }
+                # 后置校验：确认真的消失，避免"假成功"
+                $verify = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("-d", $distro, "--", "bash", "-c", "if [ -e ~/$t ]; then echo EXISTS; fi")
+                $verifyText = (@($verify.Output) -join "`n")
+                if ($verify.Ok -and $verifyText -notmatch "EXISTS") {
+                    Write-Log "    已删除: ~/$t"
+                    $script:Stats.Deleted++
+                } else {
+                    Write-Log "    [FAIL] 删除后仍存在: ~/$t" -Level "Error"
+                    Add-ErrorItem -Stage "M21 $distro" -Message "删除后仍存在: $t"
+                    $script:Stats.Failed++
+                }
+            } else {
+                Write-Log "    [SKIP] 不存在: ~/$t" -Level "Info"
+                $script:Stats.Skipped++
             }
         }
-        # 清理 git 配置中的凭证辅助器设置（保留其他配置）
-        if (-not $script:TestMode) {
-            try {
-                wsl.exe -d $distro -- bash -c "git config --global --unset credential.helper 2>/dev/null; git config --global --unset user.email 2>/dev/null; git config --global --unset user.name 2>/dev/null" 2>$null
-                Write-Log "    已清理 git 全局凭证配置"
-            } catch { }
+        # 清理 git 配置中的凭证辅助器设置（保留其他配置）；退出码 5 = 键不存在
+        $gitResult = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("-d", $distro, "--", "bash", "-c", "git config --global --unset credential.helper 2>/dev/null; git config --global --unset user.email 2>/dev/null; git config --global --unset user.name 2>/dev/null") -SuccessExitCodes @(0, 5)
+        if ($gitResult.Ok) {
+            Write-Log "    已清理 git 全局凭证配置"
         } else {
-            Write-Log "    [TEST] 将清理 git 全局凭证配置" -Level "Warning"
+            Write-Log "    [FAIL] git 全局配置清理失败（退出码 $($gitResult.Code)）" -Level "Error"
+            Add-ErrorItem -Stage "M21 $distro" -Message "git config --unset 失败，退出码 $($gitResult.Code)"
+            $script:Stats.Failed++
         }
     }
     Write-Log "[M21] 完成" "Success"
 }
 
 # ============================================================
-# 模块执行映射
+# 模块注册表（Id → 函数）
 # ============================================================
-$moduleMap = @{
+$script:ModuleMap = @{
     "M01" = { Invoke-M01Temp }
     "M02" = { Invoke-M02RecycleBin }
     "M03" = { Invoke-M03Traces }
@@ -1209,95 +1925,360 @@ $moduleMap = @{
     "M21" = { Invoke-M21WSL }
 }
 
+function Get-WipeModuleList {
+    return @(
+        [PSCustomObject]@{ Id = "M01"; Name = "临时文件与缓存（Temp/ThumbCache）" }
+        [PSCustomObject]@{ Id = "M02"; Name = "回收站清空" }
+        [PSCustomObject]@{ Id = "M03"; Name = "系统使用痕迹（Recent/Jumplist/剪贴板）" }
+        [PSCustomObject]@{ Id = "M04"; Name = "命令行历史与 PROFILE（PSReadLine/CMD）" }
+        [PSCustomObject]@{ Id = "M05"; Name = "下载工具配置（IDM/迅雷/BT）" }
+        [PSCustomObject]@{ Id = "M06"; Name = "截图与搜索工具历史（Snipaste/ShareX/Everything）" }
+        [PSCustomObject]@{ Id = "M07"; Name = "浏览器数据（Edge/Chrome/Firefox 含密码）" }
+        [PSCustomObject]@{ Id = "M08"; Name = "通讯软件（QQ/微信/Telegram/Discord/钉钉/飞书）" }
+        [PSCustomObject]@{ Id = "M09"; Name = "邮件客户端（Outlook/Thunderbird/Foxmail/网易邮箱大师）" }
+        [PSCustomObject]@{ Id = "M10"; Name = "网盘客户端（百度/坚果云/Dropbox/阿里）" }
+        [PSCustomObject]@{ Id = "M11"; Name = "远程会议与录屏（Zoom/Teams/腾讯会议/OBS）" }
+        [PSCustomObject]@{ Id = "M12"; Name = "笔记与知识库（Obsidian/Notion/印象/为知）" }
+        [PSCustomObject]@{ Id = "M13"; Name = "密码管理器（Sticky Password/1P/Bitwarden/KeePass）" }
+        [PSCustomObject]@{ Id = "M14"; Name = "数据库工具（Navicat/DBeaver/SSMS/MySQL WB）" }
+        [PSCustomObject]@{ Id = "M15"; Name = "远程连接（SSH/PuTTY/WinSCP/TeamViewer/FileZilla）" }
+        [PSCustomObject]@{ Id = "M16"; Name = "游戏与创意软件（Unity/Steam/Epic/Adobe/Figma）" }
+        [PSCustomObject]@{ Id = "M17"; Name = "网络隧道工具（OpenVPN/WG/Clash 等）" }
+        [PSCustomObject]@{ Id = "M18"; Name = "版本控制凭证（Git/SVN/Mercurial）" }
+        [PSCustomObject]@{ Id = "M19"; Name = "开发工具 token（VSCode/VS/Docker/Cloud/VM/Android/Rust/Helm/Terraform/Maven/Conda/Postman）" }
+        [PSCustomObject]@{ Id = "M20"; Name = "微软账户+凭据管理器+DPAPI+系统日志（终极）" }
+        [PSCustomObject]@{ Id = "M21"; Name = "WSL 发行版内个人数据（.ssh/.aws/git-credentials/history）" }
+    )
+}
+
 # ============================================================
-# 执行已选模块（带进度显示 + ETA）
+# 可选：空闲空间擦除（cipher /w，best-effort）
 # ============================================================
-$startTime = Get-Date
-$currentStep = 0
-foreach ($mod in $selectedModules) {
-    $currentStep++
-    Write-ModuleHeader -Current $currentStep -Total $totalSteps -Id $mod.Id -Name $mod.Name
-    $modStart = Get-Date
-    $beforeDeleted = $script:Stats.Deleted
-    $beforeFailed = $script:Stats.Failed
-    $beforeSkipped = $script:Stats.Skipped
-    try {
-        & $moduleMap[$mod.Id]
-    } catch {
-        Add-ErrorItem -Stage $mod.Id -Message "模块执行异常: $($_.Exception.Message)"
-        Write-Log "  模块异常: $($_.Exception.Message)" -Level "Error"
+function Invoke-SecureErase {
+    Write-Log "[SecureErase] 空闲空间擦除（best-effort；SSD 因 TRIM/磨损均衡不保证）..." "Step"
+    $drives = @($env:SystemDrive)
+    if ($script:Options.IncludeOtherDrives -or $script:Options.IncludeRemovable) {
+        $filter = if ($script:Options.IncludeRemovable) { "DriveType=2 or DriveType=3" } else { "DriveType=3" }
+        try {
+            $enumerated = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter $filter -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.DeviceID })
+            if ($enumerated.Count -gt 0) { $drives = $enumerated }
+        } catch { }
     }
-    $modElapsed = (Get-Date) - $modStart
-    $modDeleted = $script:Stats.Deleted - $beforeDeleted
-    $modFailed = $script:Stats.Failed - $beforeFailed
-    $modSkipped = $script:Stats.Skipped - $beforeSkipped
-    $script:ModuleStats[$mod.Id] = @{
-        Deleted = $modDeleted
-        Failed = $modFailed
-        Skipped = $modSkipped
-        Seconds = [math]::Round($modElapsed.TotalSeconds, 1)
-    }
-    Write-Log "  模块耗时 $([math]::Round($modElapsed.TotalSeconds, 1))s | 增量: 删$modDeleted 失败$modFailed 跳过$modSkipped" "Info"
-    # ETA 预估
-    if ($currentStep -lt $totalSteps) {
-        $avgPerStep = ((Get-Date) - $startTime).TotalSeconds / $currentStep
-        $remaining = ($totalSteps - $currentStep) * $avgPerStep
-        Write-Log "  预计剩余: $([math]::Round($remaining, 0))s（共 $totalSteps 步，已完成 $currentStep 步）" "Info"
+    foreach ($drive in $drives) {
+        if (-not $drive) { continue }
+        if ($script:TestMode) {
+            Write-Log "  [TEST] 将执行 cipher /w:$drive" -Level "Warning"
+            continue
+        }
+        $result = Invoke-NativeCommand -FilePath "cipher.exe" -Arguments @("/w:$drive")
+        if ($result.Ok) {
+            Write-Log "  cipher /w:$drive 完成（仅空闲空间，已删除文件不保证不可恢复）" -Level "Success"
+        } else {
+            Write-Log "  [FAIL] cipher /w:$drive 退出码 $($result.Code)" -Level "Error"
+            Add-ErrorItem -Stage "SecureErase" -Message "cipher /w:$drive 失败，退出码 $($result.Code)"
+            $script:Stats.Failed++
+        }
     }
 }
 
 # ============================================================
-# 完成汇总
+# 可选：删除卷影副本（需二次确认）
 # ============================================================
-$elapsed = (Get-Date) - $startTime
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Green
-Write-Host "  全部清理完成！" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Green
-Write-Host ""
-Write-Host "⏱️ 总耗时: $([math]::Round($elapsed.TotalSeconds, 1)) 秒" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "📊 执行统计：" -ForegroundColor Cyan
-Write-Host "   已删除: $($script:Stats.Deleted)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)" -ForegroundColor White
-Write-Host ""
-# 每模块统计表
-if ($script:ModuleStats.Count -gt 0) {
-    Write-Host "📊 各模块明细：" -ForegroundColor Cyan
-    $moduleRows = @()
-    foreach ($mod in $selectedModules) {
-        if ($script:ModuleStats.ContainsKey($mod.Id)) {
-            $s = $script:ModuleStats[$mod.Id]
-            $moduleRows += [PSCustomObject]@{
-                模块 = $mod.Id
-                删除 = $s.Deleted
-                失败 = $s.Failed
-                跳过 = $s.Skipped
-                耗时s = $s.Seconds
-            }
+function Invoke-VolumeShadowCleanup {
+    Write-Log "[VSS] 删除卷影副本..." "Step"
+    if ($script:TestMode) {
+        Write-Log "  [TEST] 将删除卷影副本（测试模式跳过）" -Level "Warning"
+        return
+    }
+    if ($script:Options.NonInteractive) {
+        Write-Log "  [SKIP] -IncludeVss 需要交互式二次确认；-NonInteractive 下已跳过" -Level "Warning"
+        Add-ErrorItem -Stage "VSS" -Message "非交互模式下跳过卷影副本删除（安全策略）"
+        return
+    }
+    Write-Host "⚠️ 即将删除本机所有卷影副本（系统还原点 / 文件历史快照）。此操作不可逆。" -ForegroundColor Red
+    $answer = Read-Host "确认删除卷影副本？请输入 DELETE-VSS 继续，其他任意输入取消"
+    if ($answer -ne "DELETE-VSS") {
+        Write-Log "  已取消卷影副本删除" -Level "Warning"
+        return
+    }
+    $targets = @($env:SystemDrive)
+    if ($script:Options.IncludeOtherDrives) {
+        try {
+            $enumerated = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.DeviceID })
+            if ($enumerated.Count -gt 0) { $targets = $enumerated }
+        } catch { }
+    }
+    foreach ($drive in $targets) {
+        if (-not $drive) { continue }
+        $result = Invoke-NativeCommand -FilePath "vssadmin.exe" -Arguments @("delete", "shadows", "/for=$drive", "/all", "/quiet")
+        if ($result.Ok) {
+            Write-Log "  已删除 $drive 卷影副本" -Level "Success"
+        } else {
+            Write-Log "  [FAIL] vssadmin $drive 退出码 $($result.Code)" -Level "Error"
+            Add-ErrorItem -Stage "VSS" -Message "vssadmin delete shadows $drive 失败，退出码 $($result.Code)"
+            $script:Stats.Failed++
         }
     }
-    $moduleRows | Format-Table -AutoSize
-    Write-Host ""
 }
-if ($script:ErrorRecords.Count -gt 0) {
-    Write-Host "📌 错误/警告详情（详见日志）：" -ForegroundColor Yellow
-    $script:ErrorRecords | Format-Table -AutoSize
-    Write-Host ""
-} else {
-    Write-Host "✅ 无错误/警告" -ForegroundColor Green
+
+# ============================================================
+# 主入口（dot-source 时不会执行）
+# ============================================================
+function Start-PersonalDataWipe {
+    [CmdletBinding()]
+    param(
+        [switch]$AllUsers,
+        [switch]$IncludeOtherDrives,
+        [switch]$IncludeRemovable,
+        [switch]$SystemWide,
+        [switch]$SecureErase,
+        [switch]$IncludeVss,
+        [switch]$NonInteractive,
+        [switch]$Yes,
+        [switch]$TestMode,
+        [string]$LogPath
+    )
+
+    # ---------- 测试模式解析（fail-safe） ----------
+    $resolution = Resolve-WipeTestMode -EnvironmentValue $env:WIPE_TEST_MODE -ForceTestMode:$TestMode
+    $script:LogPathOverride = $LogPath
+    $options = New-WipeOptions -AllUsers:$AllUsers -IncludeOtherDrives:$IncludeOtherDrives `
+        -IncludeRemovable:$IncludeRemovable -SystemWide:$SystemWide -SecureErase:$SecureErase `
+        -IncludeVss:$IncludeVss -NonInteractive:$NonInteractive -Yes:$Yes `
+        -TestModeEnabled:$resolution.Enabled
+    Initialize-WipeState -Options $options -TestModeEnabled $resolution.Enabled
+
+    # ---------- 管理员校验 ----------
+    if (-not $script:TestMode) {
+        if (-not $script:IsAdministrator) {
+            Write-Host "[ERROR] 实际清理模式需要管理员权限。请右键 PowerShell -> 以管理员身份运行" -ForegroundColor Red
+            Write-Host "[HINT] 如需仅测试扫描（不删除），请设置环境变量：`$env:WIPE_TEST_MODE='1' 或使用 -TestMode" -ForegroundColor Yellow
+            return (Get-WipeExitCode -PrerequisiteFailed)
+        }
+    } elseif (-not $script:IsAdministrator) {
+        Write-Host "[TEST MODE] 当前未提权：管理员专属目标（Appx -AllUsers、其他用户注册表、事件日志等）将标记为「需管理员」，不会静默消失" -ForegroundColor Magenta
+    }
+
+    if ($resolution.Warning) {
+        Write-Host "[WARN] $($resolution.Warning)" -ForegroundColor Red
+    }
+
+    # ---------- Ctrl+C 兜底关闭日志 ----------
+    $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
+        try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
+    } -SupportEvent
+    $null = Register-ObjectEvent -InputObject ([System.Console]) -EventName CancelKeyPress -Action {
+        try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
+    } -SupportEvent -ErrorAction SilentlyContinue
+
+    # ---------- 启动日志 ----------
+    try {
+        Start-Transcript -Path $script:LogFile -Force -ErrorAction Stop | Out-Null
+        $script:TranscriptActive = $true
+    } catch {
+        Write-Log "日志启动失败（继续执行，但末尾不会输出日志路径）: $($_.Exception.Message)" -Level "Warning"
+    }
+
+    $exitCode = 0
+    try {
+        # ---------- banner ----------
+        Write-Host "========================================" -ForegroundColor Cyan
+        Write-Host "  PersonalDataWipe" -ForegroundColor Cyan
+        Write-Host ("  作者: Lendo527  |  版本: v{0}  |  日期: {1}" -f $script:Version, $script:BuildDate) -ForegroundColor Gray
+        Write-Host "  本工具执行「逻辑删除」，不是防取证级擦除" -ForegroundColor Gray
+        if ($script:TestMode) {
+            Write-Host "  [TEST MODE] 仅只读枚举与计划输出，不删除/不改注册表/不停服务/不杀进程" -ForegroundColor Magenta
+        }
+        Write-Host "========================================" -ForegroundColor Cyan
+        Write-Host ""
+
+        # ---------- 作用域说明 ----------
+        Write-Host "📌 本次作用域：" -ForegroundColor Cyan
+        Write-Host "   当前用户 profile + HKCU + 当前用户 Appx（默认）" -ForegroundColor White
+        Write-Host ("   其他用户: {0} | 非系统盘: {1} | 可移动盘: {2} | 机器级目录: {3}" -f `
+            (Get-ScopeText $script:Options.AllUsers "启用(-AllUsers)" "关闭"),
+            (Get-ScopeText $script:Options.IncludeOtherDrives "启用(-IncludeOtherDrives)" "关闭"),
+            (Get-ScopeText $script:Options.IncludeRemovable "启用(-IncludeRemovable)" "关闭"),
+            (Get-ScopeText $script:Options.SystemWide "启用(-SystemWide)" "关闭")) -ForegroundColor White
+        Write-Host ("   空闲空间擦除(cipher): {0} | 卷影副本删除: {1}" -f `
+            (Get-ScopeText $script:Options.SecureErase "启用(-SecureErase)" "关闭"),
+            (Get-ScopeText $script:Options.IncludeVss "启用(-IncludeVss)" "关闭")) -ForegroundColor White
+        Write-Host ""
+        if (-not $script:TestMode) {
+            Write-Host "⚠️ 逻辑删除声明：删除的数据在 SSD、云同步端、卷影副本、备份中可能仍可恢复" -ForegroundColor Red
+            Write-Host "⚠️ 操作不可逆，请确认已备份所有需要保留的资料" -ForegroundColor Red
+            Write-Host ""
+        }
+
+        # ---------- 模块清单 ----------
+        $modules = Get-WipeModuleList
+        Write-Host "========== 清理步骤（共 $($modules.Count) 项，按从简单到困难顺序）==========" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $modules.Count; $i++) {
+            $num = "{0,2}" -f ($i + 1)
+            Write-Host "  $num. $($modules[$i].Id) - $($modules[$i].Name)" -ForegroundColor White
+        }
+        Write-Host ""
+        Write-Host "📌 执行时会显示实时进度：[当前步/总步数] Mxx - 模块名 (XX%)" -ForegroundColor Cyan
+        Write-Host "📌 每个操作显示序号：[#0001] [DEL/TEST/SKIP/REJECT/SCOPE] 路径" -ForegroundColor Cyan
+        Write-Host ""
+
+        # ---------- 确认 ----------
+        if ($script:TestMode) {
+            Write-Host "[TEST MODE] 跳过确认，直接开始只读扫描..." -ForegroundColor Magenta
+        } elseif ($script:Options.AutoConfirm) {
+            Write-Host "[-Yes] 已跳过确认，开始执行..." -ForegroundColor Yellow
+        } elseif ($script:Options.NonInteractive) {
+            Write-Log "[ERROR] -NonInteractive 必须同时指定 -Yes 才能执行" -Level "Error"
+            return (Get-WipeExitCode -PrerequisiteFailed)
+        } else {
+            $confirm = Read-Host "确认执行以上全部清理？(Y/N)"
+            if ($confirm.Trim().ToUpperInvariant() -ne "Y") {
+                Write-Log "已取消" -Level "Warning"
+                return (Get-WipeExitCode -Cancelled)
+            }
+        }
+
+        # ---------- 执行 ----------
+        $startTime = Get-Date
+        $currentStep = 0
+        $totalSteps = $modules.Count
+        foreach ($mod in $modules) {
+            $currentStep++
+            Write-ModuleHeader -Current $currentStep -Total $totalSteps -Id $mod.Id -Name $mod.Name
+            $modStart = Get-Date
+            $beforeDeleted = $script:Stats.Deleted
+            $beforePlanned = $script:Stats.Planned
+            $beforeFailed = $script:Stats.Failed
+            $beforeSkipped = $script:Stats.Skipped
+            try {
+                & $script:ModuleMap[$mod.Id] | Out-Null
+            } catch {
+                Add-ErrorItem -Stage $mod.Id -Message "模块执行异常: $($_.Exception.Message)"
+                Write-Log "  模块异常: $($_.Exception.Message)" -Level "Error"
+                $script:Stats.Failed++
+            }
+            $modElapsed = (Get-Date) - $modStart
+            $modDeleted = $script:Stats.Deleted - $beforeDeleted
+            $modPlanned = $script:Stats.Planned - $beforePlanned
+            $modFailed = $script:Stats.Failed - $beforeFailed
+            $modSkipped = $script:Stats.Skipped - $beforeSkipped
+            $script:ModuleStats[$mod.Id] = @{
+                Deleted = $modDeleted
+                Planned = $modPlanned
+                Failed  = $modFailed
+                Skipped = $modSkipped
+                Seconds = [math]::Round($modElapsed.TotalSeconds, 1)
+            }
+            if ($script:TestMode) {
+                Write-Log "  模块耗时 $([math]::Round($modElapsed.TotalSeconds, 1))s | 增量: 计划$modPlanned 失败$modFailed 跳过$modSkipped" "Info"
+            } else {
+                Write-Log "  模块耗时 $([math]::Round($modElapsed.TotalSeconds, 1))s | 增量: 删$modDeleted 失败$modFailed 跳过$modSkipped" "Info"
+            }
+            if ($currentStep -lt $totalSteps) {
+                $avgPerStep = ((Get-Date) - $startTime).TotalSeconds / $currentStep
+                $remaining = ($totalSteps - $currentStep) * $avgPerStep
+                Write-Log "  预计剩余: $([math]::Round($remaining, 0))s（共 $totalSteps 步，已完成 $currentStep 步）" "Info"
+            }
+        }
+
+        # ---------- 可选擦除步骤 ----------
+        if ($script:Options.SecureErase) {
+            Invoke-SecureErase | Out-Null
+        }
+        if ($script:Options.IncludeVss) {
+            Invoke-VolumeShadowCleanup | Out-Null
+        }
+
+        # ---------- 汇总 ----------
+        $elapsed = (Get-Date) - $startTime
+        Write-Host ""
+        Write-Host "========================================" -ForegroundColor Green
+        if ($script:Stats.Failed -gt 0) {
+            Write-Host "  清理结束（存在失败项，请查看错误详情）" -ForegroundColor Yellow
+        } elseif ($script:TestMode) {
+            Write-Host "  测试模式扫描完成（未做任何修改）" -ForegroundColor Green
+        } else {
+            Write-Host "  清理流程已执行完毕" -ForegroundColor Green
+        }
+        Write-Host "========================================" -ForegroundColor Green
+        Write-Host ""
+        Write-Host "⏱️ 总耗时: $([math]::Round($elapsed.TotalSeconds, 1)) 秒" -ForegroundColor Cyan
+        Write-Host ""
+        Write-Host "📊 执行统计：" -ForegroundColor Cyan
+        if ($script:TestMode) {
+            Write-Host "   计划删除: $($script:Stats.Planned)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)  （测试模式，实际删除 0）" -ForegroundColor White
+        } else {
+            Write-Host "   已删除: $($script:Stats.Deleted)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)  终止进程: $($script:Stats.ProcessesKilled)" -ForegroundColor White
+        }
+        Write-Host ""
+
+        if ($script:ModuleStats.Count -gt 0) {
+            Write-Host "📊 各模块明细：" -ForegroundColor Cyan
+            $moduleRows = @()
+            foreach ($mod in $modules) {
+                if ($script:ModuleStats.ContainsKey($mod.Id)) {
+                    $s = $script:ModuleStats[$mod.Id]
+                    if ($script:TestMode) {
+                        $moduleRows += [PSCustomObject]@{ 模块 = $mod.Id; 计划 = $s.Planned; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
+                    } else {
+                        $moduleRows += [PSCustomObject]@{ 模块 = $mod.Id; 删除 = $s.Deleted; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
+                    }
+                }
+            }
+            $moduleRows | Format-Table -AutoSize | Out-Host
+            Write-Host ""
+        }
+        if ($script:ErrorRecords.Count -gt 0) {
+            Write-Host "📌 错误/警告详情（详见日志）：" -ForegroundColor Yellow
+            $script:ErrorRecords | Format-Table -AutoSize | Out-Host
+            Write-Host ""
+        } else {
+            Write-Host "✅ 无错误/警告" -ForegroundColor Green
+        }
+
+        Write-Host "📌 后续步骤：" -ForegroundColor Cyan
+        if ($script:TestMode) {
+            Write-Host "  1. 核对上面的 [TEST][FOUND] 清单是否符合预期" -ForegroundColor White
+            Write-Host "  2. 确认无误后去掉测试模式再执行真实清理" -ForegroundColor White
+        } else {
+            Write-Host "  1. 重启电脑（强烈建议立即重启）" -ForegroundColor White
+            Write-Host "  2. 重启后逐一确认各软件已退出登录" -ForegroundColor White
+            Write-Host "  3. 浏览器首次启动会像新安装一样，需重新配置" -ForegroundColor White
+            Write-Host "  4. 如需转让电脑，建议执行「重置此电脑」或重装系统" -ForegroundColor White
+        }
+        Write-Host ""
+        Write-Host "📌 操作日志：" -ForegroundColor Cyan
+        if ($script:TranscriptActive) {
+            Write-Host "   $script:LogFile" -ForegroundColor Gray
+            Write-Host "   注意：日志含完整路径清单，核查后请自行删除" -ForegroundColor Yellow
+        } else {
+            Write-Host "   ⚠️ 日志未生成（Start-Transcript 启动失败），上述输出即为全部记录" -ForegroundColor Yellow
+        }
+        Write-Host ""
+
+        $exitCode = Get-WipeExitCode -Failed $script:Stats.Failed
+    } finally {
+        try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
+    }
+
+    if (-not $script:Options.NonInteractive) {
+        try { pause } catch { }
+    }
+    return $exitCode
 }
-Write-Host "📌 后续步骤：" -ForegroundColor Cyan
-Write-Host "  1. 重启电脑（强烈建议立即重启）" -ForegroundColor White
-Write-Host "  2. 重启后逐一确认各软件已退出登录" -ForegroundColor White
-Write-Host "  3. 浏览器首次启动会像新安装一样，需重新配置" -ForegroundColor White
-Write-Host "  4. 如需转让电脑，建议执行「重置此电脑」彻底清理" -ForegroundColor White
-Write-Host ""
-Write-Host "📌 操作日志：" -ForegroundColor Cyan
-if ($script:TranscriptActive) {
-    Write-Host "   $script:LogFile" -ForegroundColor Gray
-} else {
-    Write-Host "   ⚠️ 日志未生成（Start-Transcript 启动失败），上述输出即为全部记录" -ForegroundColor Yellow
+
+# 便捷输出辅助：开关状态文本
+function Get-ScopeText {
+    param($Enabled, [string]$OnText, [string]$OffText)
+    if ($Enabled) { return $OnText }
+    return $OffText
 }
-Write-Host ""
-try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
-pause
+
+# ============================================================
+# 入口守卫：直接运行才启动；dot-source（. .\PersonalDataWipe.ps1）只定义函数
+# ============================================================
+if ($MyInvocation.InvocationName -ne '.') {
+    exit (Start-PersonalDataWipe @PSBoundParameters)
+}

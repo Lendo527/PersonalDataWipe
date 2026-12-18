@@ -1,32 +1,59 @@
 PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 
-PersonalDataWipe.ps1 中的版本号（启动 banner 中的 v6.0 等）硬编码在脚本头部，
-本文件仅作为版本历史记录与变更追溯使用，不会被脚本读取。
+PersonalDataWipe.ps1 中的版本号（启动 banner 与 -Version 输出）来自脚本内
+$script:Version 常量；本文件记录版本历史与变更追溯。
 
-每次发版只需修改本文件下方的版本号与版本历史注释。
+每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
+tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 6.0
+版本号: 2.0.0
 
 
 版本历史:
 ------------------------------------------------------------------------
 
-6.0 - 终极版发布:
+2.0.0 - 安全重构版（破坏性变更，务必先读 README「升级注意」）:
+     - 作用域默认收紧：默认仅当前用户 profile + HKCU + 当前用户 Appx
+         * 其他用户 / HKU\.DEFAULT：需 -AllUsers
+         * 非系统盘：需 -IncludeOtherDrives
+         * 可移动盘：需 -IncludeRemovable
+         * %ProgramData% / Program Files 等机器级目录：需 -SystemWide
+     - 表述更正：全部「彻底擦除 / 不可恢复」改为「逻辑删除，可被恢复」，
+       并说明 SSD、云同步、卷影副本、备份的限制
+     - 新增 -SecureErase：cipher /w 空闲空间擦除（best-effort，SSD 不保证）
+     - 新增 -IncludeVss：删除卷影副本（需二次确认，测试模式跳过）
+     - 测试模式（WIPE_TEST_MODE / -TestMode）改为 fail-safe 解析：
+       接受 1/true/yes/on（大小写与空格不敏感），其他取值按未开启并明确警告
+     - 测试模式副作用归零：不删除、不写注册表、不停服务、不改 Appx、
+       不执行 cmdkey/wsl/git config/wevtutil、不终止进程、不调用 CloseMainWindow
+     - 测试模式目标枚举与真实运行一致：HKU 只读枚举 + 管理员专属目标标记
+       「需管理员」，不再静默消失
+     - 路径边界统一断言：拒绝相对路径、通配符、盘符根、上跳（..）、
+       Windows 系统目录；展开后必须落在允许根内；日志输出规范化绝对路径
+     - reparse point / junction：只删除链接本身，绝不递归到链接目标
+     - 修复 SteamPath 相对路径可按 $PWD 解析到 C:\Windows\System32 的通道
+     - 原生命令统一 Invoke-NativeCommand：调用前复位 $LASTEXITCODE 并校验退出码，
+       cmdkey / wsl / git config / wevtutil 失败不再计为「已删除」
+     - M20.5 服务处理：停止前记录状态快照，按快照恢复；停不掉则跳过删除并报错
+     - M20.4 Appx：只处理当前用户，阻止 -AllUsers 路径（会破坏其他账户包注册），
+       删除后重新注册并复检
+     - M20.7 DPAPI：只删当前用户 SID 的主密钥容器，保留 S-1-5-18
+     - M02：仅系统盘 + 当前用户 SID 回收站目录；其他盘与可移动盘需显式开关
+     - 入口重构：新增 param() / Start-PersonalDataWipe / dot-source 入口守卫，
+       可直接被 Pester dot-source 测试
+     - 新增 tests/ Pester 5 测试与 .github/workflows/ci.yml（windows-latest）
+     - 退出码契约：0=全部成功 / 2=存在失败项 / 3=取消或非交互未确认 /
+       4=前置检查失败（未提权、-NonInteractive 缺 -Yes）
+
+------------------------------------------------------------------------
+
+1.0.0 / 6.0 - 终极版（历史版本号沿用 6.0）:
      - 21 个清理模块按从简单到困难顺序统一执行
-     - Bug 修复:
-         * Steam ssfn 通配符删除失败
-         * WinRT PasswordVault 错误
-         * 事件日志处理超时
-         * COM 对象泄漏
      - 新增 M21 WSL 发行版内个人数据清理模块
-     - M17 / M19 扩展覆盖更多工具与凭证
-     - 新增 Ctrl+C 优雅退出（自动关闭 Start-Transcript 日志）
-     - 新增每模块独立统计（耗时 + 删除/失败/跳过数）+ ETA 预测
-     - 新增 TestMode（WIPE_TEST_MODE=1 环境变量）仅扫描不删除
-     - 启动流程简化为单次 Y/N 确认
-     - 实时进度显示: [当前步/总步数] Mxx - 模块名 (XX%)
-     - 每操作计数器: [#0001] [DEL/TEST/SKIP] 路径
-     - UTF-8 BOM 编码，通过 PowerShell AST 解析零错误
+     - 每模块独立统计（耗时 + 删除/失败/跳过数）+ ETA 预测
+     - 新增 TestMode（WIPE_TEST_MODE 环境变量）仅扫描不删除
+     - 实时进度显示与每操作计数器
+     - UTF-8 BOM 编码
 
 ------------------------------------------------------------------------
 
