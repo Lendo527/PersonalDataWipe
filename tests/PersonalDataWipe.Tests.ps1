@@ -1016,16 +1016,15 @@ Describe 'Appx 清单保存与重注册' {
         $stage = Join-Path $TestDrive ('appx-stage-{0}' -f [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
         $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
-        $script:AppxRegisterPath = $null
         Mock Remove-AppxPackage { }
-        Mock Add-AppxPackage { param($DisableDevelopmentMode, $Register) $script:AppxRegisterPath = $Register }
+        Mock Add-AppxPackage { }
         Mock Get-AppxPackage { [pscustomobject]@{ Name = 'MSTeams' } }
 
         $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
         $result.Status | Should -Be 'registered'
         Should -Invoke Remove-AppxPackage -Times 1 -Exactly
         Should -Invoke Add-AppxPackage -Times 1 -Exactly
-        $script:AppxRegisterPath | Should -Be (Join-Path $install 'AppxManifest.xml')
+        $result.UsedManifest | Should -Be (Join-Path $install 'AppxManifest.xml')
     }
 
     It '删除后安装目录消失时使用删除前保存的清单副本' {
@@ -1035,17 +1034,16 @@ Describe 'Appx 清单保存与重注册' {
         $stage = Join-Path $TestDrive ('appx-stage2-{0}' -f [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
         $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
-        $script:AppxRegisterPath = $null
         Mock Remove-AppxPackage { Remove-Item -LiteralPath $install -Recurse -Force }
-        Mock Add-AppxPackage { param($DisableDevelopmentMode, $Register) $script:AppxRegisterPath = $Register }
+        Mock Add-AppxPackage { }
         Mock Get-AppxPackage { [pscustomobject]@{ Name = 'MSTeams' } }
 
         $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
         $result.Status | Should -Be 'registered'
-        $script:AppxRegisterPath | Should -Not -BeNullOrEmpty
-        $script:AppxRegisterPath | Should -Match 'AppxManifest\.xml$'
-        $script:AppxRegisterPath | Should -Not -BeLike "$install*"
-        Test-Path -LiteralPath $script:AppxRegisterPath | Should -BeTrue
+        $result.UsedManifest | Should -Not -BeNullOrEmpty
+        $result.UsedManifest | Should -Match 'AppxManifest\.xml$'
+        $result.UsedManifest | Should -Not -BeLike "$install*"
+        Test-Path -LiteralPath $result.UsedManifest | Should -BeTrue
     }
 
     It '重注册失败必须返回 register-failed 并带错误信息' {
