@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -11,18 +12,32 @@ permissions:
 
 jobs:
   pester:
-    name: Pester + 语法解析 (windows-latest)
+    name: Pester (${{ matrix.name }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows PowerShell 5.1
+            shell: powershell
+            expected_major: 5
+          - name: PowerShell 7
+            shell: pwsh
+            expected_major: 7
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: PowerShell 版本信息
-        shell: pwsh
-        run: $PSVersionTable | Out-String | Write-Host
+      - name: 确认 PowerShell 版本
+        shell: ${{ matrix.shell }}
+        run: |
+          Write-Host ($PSVersionTable | Out-String)
+          if ([int]$PSVersionTable.PSVersion.Major -ne [int]'${{ matrix.expected_major }}') {
+            throw "期望 PowerShell ${{ matrix.expected_major }}，实际 $($PSVersionTable.PSVersion)"
+          }
 
       - name: 语法解析（不执行脚本）
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: |
           $errors = $null
           $tokens = $null
@@ -37,7 +52,7 @@ jobs:
           Write-Host "语法解析通过：0 错误"
 
       - name: 测试文件语法解析
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: |
           $failed = 0
           Get-ChildItem ./tests -Filter *.ps1 -Recurse | ForEach-Object {
@@ -53,13 +68,17 @@ jobs:
           Write-Host "测试文件语法解析通过"
 
       - name: 安装 Pester 5
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
+            Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null
+          }
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
-          Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Force -Scope CurrentUser -SkipPublisherCheck
+          Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber
 
       - name: 运行 Pester（只读，不执行任何清理）
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         run: |
           $pester = Get-Module -ListAvailable Pester |
             Where-Object { $_.Version.Major -eq 5 } |
@@ -72,3 +91,66 @@ jobs:
           $config.Run.Exit = $true
           $config.Output.Verbosity = 'Detailed'
           Invoke-Pester -Configuration $config
+
+  checksums:
+    name: SHA256SUMS
+    runs-on: windows-latest
+    needs: pester
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 生成 SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @('PersonalDataWipe.ps1', 'README.md', 'VERSION')
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $lines | Set-Content -LiteralPath 'SHA256SUMS.txt' -Encoding ascii
+          Get-Content -LiteralPath 'SHA256SUMS.txt' | Write-Host
+
+      - name: 上传校验和
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS.txt
+          retention-days: 30
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [pester, checksums]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载校验和
+        uses: actions/download-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release-assets
+
+      - name: 创建/更新 Release 并上传资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ls -l release-assets
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "release-assets/SHA256SUMS.txt" \
+              PersonalDataWipe.ps1 README.md VERSION --clobber
+          else
+            gh release create "$tag" \
+              --title "PersonalDataWipe $tag" \
+              --generate-notes \
+              --verify-tag \
+              "release-assets/SHA256SUMS.txt" \
+              PersonalDataWipe.ps1 README.md VERSION
+          fi

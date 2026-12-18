@@ -16,6 +16,7 @@ BeforeAll {
         ProgramFiles     = $env:ProgramFiles
         'ProgramFiles(x86)' = ${env:ProgramFiles(x86)}
         SystemDrive      = $env:SystemDrive
+        PUBLIC           = $env:PUBLIC
         WIPE_TEST_MODE   = $env:WIPE_TEST_MODE
     }
     $env:USERPROFILE = 'C:\Users\tester'
@@ -26,6 +27,7 @@ BeforeAll {
     $env:ProgramFiles = 'C:\Program Files'
     ${env:ProgramFiles(x86)} = 'C:\Program Files (x86)'
     $env:SystemDrive = 'C:'
+    $env:PUBLIC = 'C:\Users\Public'
     $env:WIPE_TEST_MODE = $null
 
     . $script:ScriptPath
@@ -45,6 +47,14 @@ BeforeAll {
         $script:AllowedPathRoots = $script:UserRoots
         $script:DisabledMachineRoots = $script:MachineRoots
         $script:Options = New-WipeOptions
+        $script:TestMode = $false
+        $script:TestModeExplicit = $false
+        $script:DryRun = $false
+        $script:DryRunTargets = @()
+        $script:CurrentModule = 'Unknown'
+        $script:ReportPath = $null
+        $script:SummaryFile = $null
+        $script:LogFile = $null
     }
 }
 
@@ -470,10 +480,345 @@ Describe '版本一致性' {
         $versionText = Get-Content -LiteralPath $versionFile -Raw
         $readmeText = Get-Content -LiteralPath $readmeFile -Raw
 
-        $versionText | Should -Match '版本号:\s*2\.0\.0'
-        $readmeText | Should -Match '版本\*\*:\s*v?2\.0\.0'
-        $script:SourceText | Should -Match '\$script:Version\s*=\s*"2\.0\.0"'
+        $versionText | Should -Match '版本号:\s*2\.1\.0'
+        $readmeText | Should -Match '版本\*\*:\s*v?2\.1\.0'
+        $script:SourceText | Should -Match '\$script:Version\s*=\s*"2\.1\.0"'
         # banner 使用变量而非硬编码，避免第四处漂移
         $script:SourceText | Should -Not -Match '版本: v6\.'
+    }
+}
+
+Describe '模块选择（-Modules / -Exclude）' {
+    BeforeAll {
+        $script:SelectionModules = Get-WipeModuleList
+    }
+
+    It '默认选择全部 21 个模块' {
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules
+        $selection.Selected.Count | Should -Be 21
+        $selection.Invalid.Count | Should -Be 0
+    }
+
+    It '按模块 ID 选择且大小写不敏感' {
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Include @('m01', 'M03')
+        ($selection.Selected.Id -join ',') | Should -Be 'M01,M03'
+        $selection.Invalid.Count | Should -Be 0
+    }
+
+    It '单个逗号分隔字符串也能拆分' {
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Include @('M01,M03')
+        ($selection.Selected.Id -join ',') | Should -Be 'M01,M03'
+    }
+
+    It '按完整名称选择' {
+        $target = $script:SelectionModules | Where-Object { $_.Id -eq 'M07' }
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Include @($target.Name)
+        $selection.Selected.Count | Should -Be 1
+        $selection.Selected[0].Id | Should -Be 'M07'
+    }
+
+    It '按 ID 或名称排除' {
+        $byId = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Exclude @('M21')
+        $byId.Selected.Count | Should -Be 20
+        ($byId.Selected.Id -contains 'M21') | Should -BeFalse
+
+        $target = $script:SelectionModules | Where-Object { $_.Id -eq 'M01' }
+        $byName = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Exclude @($target.Name)
+        $byName.Selected.Count | Should -Be 20
+        ($byName.Selected.Id -contains 'M01') | Should -BeFalse
+    }
+
+    It '排除优先于选择' {
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Include @('M01', 'M02') -Exclude @('M01')
+        ($selection.Selected.Id -join ',') | Should -Be 'M02'
+    }
+
+    It '非法名称进入 Invalid，不静默忽略' {
+        $selection = Resolve-WipeModuleSelection -AllModules $script:SelectionModules -Include @('M01', 'NOT-A-MODULE')
+        @($selection.Invalid) | Should -Contain 'NOT-A-MODULE'
+        ($selection.Selected.Id -join ',') | Should -Be 'M01'
+    }
+}
+
+Describe 'DryRun 计划模式' {
+    BeforeEach {
+        Reset-WipeStats
+        $script:DryRun = $true
+        $script:TestMode = $true
+        $script:TestModeExplicit = $true
+        $script:Options = New-WipeOptions -DryRun -TestModeEnabled $true
+        $script:CurrentModule = 'M01'
+    }
+
+    It '存在的目标记录 would-delete，且不调用 Remove-Item' {
+        Mock Test-Path { $true }
+        Mock Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::Directory } }
+        Mock Remove-Item { }
+
+        $result = Remove-PathSafe -Path 'C:\Users\tester\AppData\Roaming\Thunder' -Stage 'unit'
+        $result | Should -BeTrue
+        $script:DryRunTargets.Count | Should -Be 1
+        $script:DryRunTargets[0].Module | Should -Be 'M01'
+        $script:DryRunTargets[0].Status | Should -Be 'would-delete'
+        $script:DryRunTargets[0].Action | Should -Be 'DeletePath'
+        Should -Invoke Remove-Item -Times 0 -Exactly
+    }
+
+    It '不存在的目标记录 skipped' {
+        Mock Test-Path { $false }
+
+        Remove-PathSafe -Path 'C:\Users\tester\AppData\Roaming\Missing' -Stage 'unit' | Out-Null
+        $script:DryRunTargets.Count | Should -Be 1
+        $script:DryRunTargets[0].Status | Should -Be 'skipped'
+        $script:DryRunTargets[0].Detail | Should -Be 'not-found'
+    }
+
+    It '超出作用域的目标记录 scope-excluded' {
+        Remove-PathSafe -Path 'C:\ProgramData\Thunder Network' -Stage 'unit' | Out-Null
+        $script:DryRunTargets.Count | Should -Be 1
+        $script:DryRunTargets[0].Status | Should -Be 'scope-excluded'
+    }
+
+    It '非法路径记录 skipped 并计失败' {
+        Mock Remove-Item { }
+        Remove-PathSafe -Path '.\config' -Stage 'unit' | Out-Null
+        $script:DryRunTargets[0].Status | Should -Be 'skipped'
+        $script:Stats.Failed | Should -Be 1
+        Should -Invoke Remove-Item -Times 0 -Exactly
+    }
+
+    It '注册表目标记录 would-delete 且不写注册表' {
+        $script:CurrentUserSid = 'S-1-5-21-1111-2222-3333-1001'
+        Mock Test-Path { $true }
+        Mock Remove-Item { }
+
+        Remove-RegistryKey -Path 'HKCU:\Software\Microsoft\IdentityCRL' -Stage 'unit'
+        $script:DryRunTargets.Count | Should -Be 1
+        $script:DryRunTargets[0].Action | Should -Be 'DeleteRegistryKey'
+        $script:DryRunTargets[0].Status | Should -Be 'would-delete'
+        Should -Invoke Remove-Item -Times 0 -Exactly
+    }
+
+    It 'DryRun 记录运行中的进程但不调用 Stop-Process' {
+        $script:Options = New-WipeOptions -DryRun -TestModeEnabled $true
+        Mock Get-Process { [pscustomobject]@{ Name = 'notepad' } }
+        Mock Stop-Process { }
+
+        $result = Stop-ProcessAndWait -ProcessNames @('notepad') -TimeoutSeconds 1
+        $result | Should -BeNullOrEmpty
+        $script:DryRunTargets.Count | Should -Be 1
+        $script:DryRunTargets[0].Action | Should -Be 'StopProcess'
+        $script:DryRunTargets[0].Status | Should -Be 'would-delete'
+        Should -Invoke Stop-Process -Times 0 -Exactly
+    }
+
+    It '导出 JSON 报告包含汇总、目标和隐私提示' {
+        $script:CurrentModule = 'M01'
+        Add-DryRunTarget -Target 'C:\Users\tester\AppData\Roaming\A' -Action 'DeletePath' -Status 'would-delete'
+        Add-DryRunTarget -Target 'C:\ProgramData\B' -Action 'DeletePath' -Status 'scope-excluded'
+        $path = Join-Path $TestDrive 'wipe-plan.json'
+
+        $written = Export-WipeDryRunReport -Path $path -Modules (Get-WipeModuleList | Select-Object -First 1)
+        $written | Should -Be $path
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $json.Tool | Should -Be 'PersonalDataWipe'
+        $json.Version | Should -Be $script:Version
+        $json.Mode | Should -Be 'dry-run+test-mode'
+        $json.Summary.Total | Should -Be 2
+        $json.Summary.WouldDelete | Should -Be 1
+        $json.Summary.ScopeExcluded | Should -Be 1
+        @($json.Targets).Count | Should -Be 2
+        $json.Warning | Should -Match '请勿外发'
+    }
+
+    It '导出文本报告包含逐目标状态' {
+        Add-DryRunTarget -Target 'C:\Users\tester\AppData\Roaming\A' -Action 'DeletePath' -Status 'would-delete'
+        $path = Join-Path $TestDrive 'wipe-plan.txt'
+        Export-WipeDryRunReport -Path $path -Modules @() | Out-Null
+        $text = Get-Content -LiteralPath $path -Raw
+        $text | Should -Match 'PersonalDataWipe DryRun Plan'
+        $text | Should -Match 'would-delete'
+        $text | Should -Match '请勿外发'
+    }
+
+    It 'Start 入口声明 -ReportPath 仅与 -DryRun 配合' {
+        $script:SourceText | Should -Match 'ReportPath 仅与 -DryRun 配合'
+    }
+
+    It '运行模式文本区分 dry-run / test-mode / 组合' {
+        Reset-WipeStats
+        $script:DryRun = $true
+        $script:TestMode = $true
+        $script:TestModeExplicit = $false
+        (Get-WipeRunModeText) | Should -Be 'dry-run'
+
+        $script:TestMode = $true
+        $script:DryRun = $false
+        $script:TestModeExplicit = $true
+        (Get-WipeRunModeText) | Should -Be 'test-mode'
+
+        $script:DryRun = $true
+        (Get-WipeRunModeText) | Should -Be 'dry-run+test-mode'
+
+        $script:DryRun = $false
+        $script:TestMode = $false
+        $script:TestModeExplicit = $false
+        (Get-WipeRunModeText) | Should -Be 'real'
+    }
+}
+
+Describe '日志路径与脱敏' {
+    It '默认日志目录机器级优先，不回落到用户桌面' {
+        $candidates = Get-WipeLogPathCandidates -ProgramData 'C:\ProgramData' -Public 'C:\Users\Public' -Temp 'C:\Temp'
+        $candidates[0] | Should -Match 'ProgramData[\\/]PersonalDataWipe[\\/]Logs$'
+        $candidates[1] | Should -Match 'Users[\\/]Public[\\/]PersonalDataWipe[\\/]Logs$'
+        $candidates[2] | Should -Match 'Temp[\\/]PersonalDataWipe[\\/]Logs$'
+        $script:SourceText | Should -Not -Match 'Desktop\\PersonalDataWipe_'
+    }
+
+    It '-LogPath 覆盖默认路径' {
+        (Get-PreferredWipeLogPath -Override 'D:\logs\custom.log' -TimeStamp '20260101_000000') | Should -Be 'D:\logs\custom.log'
+    }
+
+    It '默认文件名带时间戳并位于 ProgramData' {
+        $path = Get-PreferredWipeLogPath -TimeStamp '20260101_000000' -ProgramData 'C:\ProgramData' -Public 'C:\Users\Public' -Temp 'C:\Temp'
+        $path | Should -Match 'ProgramData[\\/]PersonalDataWipe[\\/]Logs[\\/]PersonalDataWipe_20260101_000000\.log$'
+    }
+
+    It '脱敏用户名、SID、用户目录与机器名' {
+        $text = 'C:\Users\alice\AppData\Roaming\x S-1-5-21-1111-2222-3333-1001 alice PC-TEST'
+        $redacted = Protect-WipeText -Text $text -UserName 'alice' -UserProfile 'C:\Users\alice' `
+            -UserSid 'S-1-5-21-1111-2222-3333-1001' -ComputerName 'PC-TEST'
+        $redacted | Should -Match '%USERPROFILE%'
+        $redacted | Should -Match '<SID>'
+        $redacted | Should -Match '<HOST>'
+        $redacted | Should -Not -Match 'alice'
+        $redacted | Should -Not -Match 'PC-TEST'
+    }
+
+    It '保护当前日志/报告路径（含父目录与子路径）' {
+        Reset-WipeStats
+        $script:LogFile = 'C:\ProgramData\PersonalDataWipe\Logs\a.log'
+        (Test-ProtectedWipeArtifact -Path 'C:\ProgramData\PersonalDataWipe\Logs\a.log') | Should -BeTrue
+        (Test-ProtectedWipeArtifact -Path 'C:\ProgramData\PersonalDataWipe\Logs') | Should -BeTrue
+        (Test-ProtectedWipeArtifact -Path 'C:\ProgramData\PersonalDataWipe\Logs\a.log\child') | Should -BeTrue
+        (Test-ProtectedWipeArtifact -Path 'C:\ProgramData\Thunder Network') | Should -BeFalse
+    }
+
+    It '结构化摘要为脱敏 JSON' {
+        Reset-WipeStats
+        $script:Stats.Deleted = 2
+        $script:Stats.Failed = 1
+        $script:ModuleStats['M01'] = @{ Deleted = 2; Planned = 0; Failed = 1; Skipped = 3; Seconds = 1.2 }
+        $script:ErrorRecords = @([pscustomobject]@{ Stage = 'M01'; Message = 'failed C:\Users\alice\secret'; Time = '00:00:00' })
+        $path = Join-Path $TestDrive 'summary.json'
+
+        Write-WipeSummaryFile -Path $path | Out-Null
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $json.Tool | Should -Be 'PersonalDataWipe'
+        $json.Totals.Deleted | Should -Be 2
+        @($json.Modules)[0].Id | Should -Be 'M01'
+        @($json.Errors)[0].Message | Should -Not -Match 'alice'
+    }
+
+    It '不记录凭据 Target，且提供 -NoTranscript' {
+        $script:SourceText | Should -Not -Match '已删除凭据: \$target'
+        $script:SourceText | Should -Match 'Target 已脱敏'
+        $script:SourceText | Should -Match '\[switch\]\$NoTranscript'
+        $script:SourceText | Should -Match 'Start-Transcript'
+    }
+}
+
+Describe 'AllUsers 与作用域开关' {
+    It '默认四个危险开关均为关闭' {
+        $options = New-WipeOptions
+        $options.AllUsers | Should -BeFalse
+        $options.IncludeOtherDrives | Should -BeFalse
+        $options.IncludeRemovable | Should -BeFalse
+        $options.SystemWide | Should -BeFalse
+        $options.DryRun | Should -BeFalse
+    }
+
+    It '-AllUsers 开启注册表/回收站多用户范围，但不扩大文件 profile 根' {
+        $options = New-WipeOptions -AllUsers
+        $options.AllUsers | Should -BeTrue
+        Initialize-WipeState -Options $options -TestModeEnabled $false
+        ($script:AllowedPathRoots -contains 'C:\Users\tester\AppData\Roaming') | Should -BeTrue
+        ($script:AllowedPathRoots -contains 'C:\ProgramData') | Should -BeFalse
+        $sid = 'S-1-5-21-1111-2222-3333-1001'
+        (Test-RegistryPathAllowed -Path 'Registry::HKEY_USERS\S-1-5-21-9999-8888-7777-1002\Software\Microsoft\IdentityCRL' -CurrentUserSid $sid -AllUsers).Allowed | Should -BeTrue
+    }
+
+    It '-IncludeRemovable 只影响回收站枚举，不把其他盘加入文件白名单' {
+        $options = New-WipeOptions -IncludeRemovable
+        $options.IncludeRemovable | Should -BeTrue
+        Initialize-WipeState -Options $options -TestModeEnabled $false
+        ($script:AllowedPathRoots -contains 'D:\') | Should -BeFalse
+    }
+
+    It '-IncludeOtherDrives 才扩大文件白名单到其他盘' {
+        $options = New-WipeOptions -IncludeOtherDrives
+        Initialize-WipeState -Options $options -TestModeEnabled $false
+        ($script:AllowedPathRoots -contains 'D:\') | Should -BeTrue
+    }
+
+    It 'Appx 仍禁止 -AllUsers，只注册当前用户' {
+        $script:SourceText | Should -Match '已阻止 Appx 的 -AllUsers 路径'
+        $script:SourceText | Should -Not -Match 'Remove-AppxPackage -AllUsers'
+        $script:SourceText | Should -Not -Match 'Get-AppxPackage -AllUsers'
+    }
+}
+
+Describe 'PowerShell 5.1 / 7 入口守卫' {
+    It '脚本声明 #Requires -Version 5.1' {
+        $script:SourceText | Should -Match '#Requires -Version 5\.1'
+    }
+
+    It 'probe：-File 执行入口，dot-source 不执行入口' {
+        $probe = Join-Path $TestDrive 'guard-probe.ps1'
+        @'
+param([switch]$Flag)
+if ($MyInvocation.InvocationName -ne '.') { 'ENTRY-RAN' } else { 'DOT-SOURCED' }
+'@ | Set-Content -LiteralPath $probe -Encoding UTF8
+
+        $exe = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+        if (-not $exe) { $exe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source }
+        if (-not $exe) { $exe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source }
+        $exe | Should -Not -BeNullOrEmpty
+        $fileOutput = (& $exe -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1) -join "`n"
+        $fileOutput | Should -Match 'ENTRY-RAN'
+
+        $dotOutput = (. $probe) -join "`n"
+        $dotOutput | Should -Match 'DOT-SOURCED'
+    }
+
+    It '实际脚本以 dot-source 守卫结尾' {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$errors)
+        $errors.Count | Should -Be 0
+        $last = $ast.EndBlock.Statements[-1]
+        $last.Clauses[0].Item1.Extent.Text | Should -Match '\$MyInvocation\.InvocationName\s+-ne\s+''\.'''
+    }
+}
+
+Describe 'DryRun / 模块参数静态契约' {
+    It '参数与文档入口存在' {
+        $script:SourceText | Should -Match '\[switch\]\$DryRun'
+        $script:SourceText | Should -Match '\[string\[\]\]\$Modules'
+        $script:SourceText | Should -Match '\[string\[\]\]\$Exclude'
+        $script:SourceText | Should -Match '\[switch\]\$NoTranscript'
+        $script:SourceText | Should -Match '\[string\]\$ReportPath'
+    }
+
+    It 'DryRun 不启动 transcript' {
+        $script:SourceText | Should -Match '-not \$script:DryRun'
+        $script:SourceText | Should -Match 'Resolve-WipeWritableLogPath'
+    }
+
+    It 'DryRun 目标状态覆盖四种约定值' {
+        foreach ($status in @('would-delete', 'skipped', 'requires-admin', 'scope-excluded')) {
+            $script:SourceText | Should -Match ([regex]::Escape("'$status'"))
+        }
     }
 }

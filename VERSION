@@ -6,10 +6,40 @@ $script:Version 常量；本文件记录版本历史与变更追溯。
 每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
 tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 2.0.0
+版本号: 2.1.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.1.0 - 可核对 / 可选择 / 隐私日志 / 发布校验:
+     - 新增 -DryRun 计划模式：零副作用枚举当前作用域目标，输出
+       模块 / 目标 / 动作 / 状态（would-delete / skipped / requires-admin /
+       scope-excluded）与汇总；不写 transcript、不停服务、不杀进程、
+       不修改 Appx、不启动 WSL 发行版
+     - 新增 -ReportPath：仅与 -DryRun 配合，按扩展名导出 JSON 或文本计划，
+       报告首尾提示「含个人数据位置，请勿外发」
+     - 新增 -Modules / -Exclude：按模块 ID 或完整名称选择/排除，
+       非法名称在确认前中止并打印可用列表；排除优先于选择
+     - 日志默认路径移出被清理目录：
+       %ProgramData%\PersonalDataWipe\Logs → %PUBLIC% → %TEMP% 回退；
+       -LogPath 仍可覆盖
+     - 新增 -NoTranscript：不启动 Start-Transcript，仍写脱敏结构化摘要
+     - 日志脱敏：用户名 <USER>、SID <SID>、用户目录 %USERPROFILE%、
+       机器名 <HOST>；凭据只记录数量，不记录 Target 值；正常结束后
+       对 transcript 再做一次脱敏
+     - 新增 *.summary.json：版本/模式/模块级统计/错误表（脱敏）
+     - 保护当前日志/报告路径：Remove-PathSafe 命中日志或报告所在路径时
+       输出 [PROTECT] 并跳过，避免自己删自己
+     - -AllUsers 语义核对：参数整体可用（其他用户注册表/回收站），
+       仅 Appx 的 -AllUsers 路径继续阻止；文件侧仍只处理当前用户 profile
+     - 补充 -IncludeOtherDrives / -IncludeRemovable / -SystemWide 默认与
+       显式行为测试
+     - CI 增加 Windows PowerShell 5.1 + PowerShell 7 矩阵（Pester 5），
+       生成 SHA256SUMS.txt（脚本 + README/VERSION）并作为 Release 资产上传
+     - 新增入口守卫在 -File / dot-source 下的测试；CI 不执行真实清理
+     - 版本号同步：脚本 banner / README / VERSION / Pester 断言
+
 ------------------------------------------------------------------------
 
 2.0.0 - 安全重构版（破坏性变更，务必先读 README「升级注意」）:

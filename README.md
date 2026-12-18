@@ -5,10 +5,10 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与完整日志，并内置**测试模式**供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.0.0
+- **版本**: v2.1.0
 - **发布日期**: 2026-12-18
 - **适用系统**: Windows 10 / Windows 11
-- **PowerShell**: 5.1+（Windows 内置，无需额外运行时）
+- **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
 
 ---
 
@@ -17,14 +17,16 @@
 - [安全声明（务必先读）](#安全声明务必先读)
 - [默认作用域与危险开关](#默认作用域与危险开关)
 - [参数说明](#参数说明)
+- [DryRun 计划模式](#dryrun-计划模式)
+- [模块选择与排除](#模块选择与排除)
 - [21 个清理模块](#21-个清理模块)
 - [使用方法](#使用方法)
 - [测试模式](#测试模式)
 - [可选：空闲空间擦除与卷影副本](#可选空闲空间擦除与卷影副本)
-- [日志位置](#日志位置)
+- [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
-- [从 1.x / 6.0 升级到 2.0.0](#从-1x--60-升级到-200)
+- [从 1.x / 6.0 / 2.0 升级到 2.1.0](#从-1x--60--20-升级到-210)
 - [测试与 CI](#测试与-ci)
 - [常见问题](#常见问题)
 - [技术实现](#技术实现)
@@ -70,6 +72,13 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 
 > 被跳过的目标会以 `[SCOPE]` 前缀记录在日志里，而不是静默消失。
 
+### `-AllUsers` 的实际语义（v2.1.0 核对）
+
+- **整个参数没有被禁用**：`-AllUsers` 会开启其他用户 `HKEY_USERS\S-1-5-21-*` 配置单元、`HKU\.DEFAULT` 与所有用户回收站 SID 目录的处理。
+- **只有 Appx 的 `-AllUsers` 路径被明确阻止**：`Remove-AppxPackage -AllUsers` 会让其他账户永久丢失包注册，脚本只对当前用户执行 Appx 重置，并在日志中写入“已阻止 Appx 的 -AllUsers 路径”。
+- 该参数不会把其他用户的 profile 文件目录加入删除白名单；文件侧仍只处理当前用户 profile。
+- 真实执行 `-AllUsers` 仍需通过开始前的 Y/N 确认；非交互场景必须同时提供 `-NonInteractive -Yes`，否则以退出码 4 中止。
+
 ---
 
 ## 参数说明
@@ -77,12 +86,15 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 ```powershell
 .\PersonalDataWipe.ps1 [-AllUsers] [-IncludeOtherDrives] [-IncludeRemovable]
                        [-SystemWide] [-SecureErase] [-IncludeVss]
-                       [-NonInteractive] [-Yes] [-TestMode] [-LogPath <path>]
+                       [-NonInteractive] [-Yes] [-TestMode]
+                       [-DryRun] [-ReportPath <path>]
+                       [-Modules <id|name,...>] [-Exclude <id|name,...>]
+                       [-NoTranscript] [-LogPath <path>]
 ```
 
 | 参数 | 作用 |
 |---|---|
-| `-AllUsers` | 处理其他用户的数据（其他 HKU SID、`HKU\.DEFAULT`、所有用户的回收站目录） |
+| `-AllUsers` | 处理其他用户的数据（其他 HKU SID、`HKU\.DEFAULT`、所有用户的回收站目录）；Appx 仍只处理当前用户 |
 | `-IncludeOtherDrives` | 允许处理非系统盘上的目标 |
 | `-IncludeRemovable` | 允许处理可移动盘的回收站 |
 | `-SystemWide` | 允许处理 `%ProgramData%` / `Program Files` 等机器级目录 |
@@ -90,10 +102,98 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | `-IncludeVss` | 删除卷影副本；执行前需输入 `DELETE-VSS` 二次确认；测试模式跳过 |
 | `-NonInteractive` | 不进行任何交互（不 `Read-Host`、不 `pause`）；必须同时指定 `-Yes` |
 | `-Yes` | 跳过开始前的 Y/N 确认 |
-| `-TestMode` | 强制测试模式（等价于 `WIPE_TEST_MODE=1`） |
-| `-LogPath` | 自定义日志路径；默认写入当前用户桌面 |
+| `-TestMode` | 强制测试模式（等价于 `WIPE_TEST_MODE=1`）；保留 `[TEST]` 输出与 transcript |
+| `-DryRun` | 计划模式：零副作用枚举目标，输出模块/目标/动作/状态与汇总；不写 transcript |
+| `-ReportPath` | 仅与 `-DryRun` 配合：按扩展名导出 JSON（`.json`）或文本（其他）计划报告 |
+| `-Modules` | 只执行指定模块，按 ID 或完整名称匹配，逗号分隔或重复传参 |
+| `-Exclude` | 排除指定模块，按 ID 或完整名称匹配；排除优先于选择 |
+| `-NoTranscript` | 不启动 `Start-Transcript`，仍写入脱敏结构化 JSON 摘要 |
+| `-LogPath` | 自定义日志路径；默认 `%ProgramData%\PersonalDataWipe\Logs`，无权限时回退 |
 
-无参数运行时，行为与旧版本一致（清理全部 21 个模块），但作用域仅限当前用户。
+无参数运行时，行为与 2.0.0 一致（清理全部 21 个模块），但作用域仅限当前用户。
+
+`-DryRun` 与 `-TestMode` 的区别：
+
+| | `-TestMode` | `-DryRun` |
+|---|---|---|
+| 副作用 | 零副作用 | 零副作用 |
+| 控制台输出 | 兼容的 `[TEST][FOUND]` 明细 | 结构化目标清单 + 汇总 |
+| transcript | 默认生成（脱敏） | 不生成 |
+| 报告 | 无 | 可用 `-ReportPath` 导出 |
+| 进程枚举 | 不调用 `Get-Process` | 只读枚举，区分 would-delete / skipped |
+
+两者可以组合；组合时仍以 `-DryRun` 的报告为准，且**不写 transcript**。
+
+---
+
+## DryRun 计划模式
+
+`-DryRun` 在**不产生任何副作用**的前提下枚举当前作用域内计划处理的目标：
+
+- 不删除文件、不写注册表、不停/启服务、不终止进程、不修改 Appx、不启动 WSL 发行版
+- 不启动 `Start-Transcript`，不向真实日志目标写入内容
+- 输出每个目标的 `模块 / 目标 / 动作 / 状态 / 详情` 与汇总
+- 状态固定为四种：`would-delete`、`skipped`、`requires-admin`、`scope-excluded`
+- 未提权时，服务/其他用户注册表/事件日志等目标标记为 `requires-admin`，而不是静默消失
+
+```powershell
+.\PersonalDataWipe.ps1 -DryRun
+.\PersonalDataWipe.ps1 -DryRun -Modules M01,M07 -Exclude M07
+.\PersonalDataWipe.ps1 -DryRun -SystemWide -IncludeOtherDrives -ReportPath .\wipe-plan.json
+```
+
+控制台输出示意：
+
+```
+📋 DryRun 目标清单（共 4 项）
+模块  目标                                              动作           状态
+----  ------------------------------------------------  -------------  --------------
+M01   %USERPROFILE%\AppData\Local\Temp\xxx              DeletePath     would-delete
+M07   %USERPROFILE%\AppData\Roaming\Mozilla\Profiles    DeletePath     skipped
+M05   C:\ProgramData\Thunder Network                    DeletePath     scope-excluded
+M20   Security                                          ClearEventLog  requires-admin
+
+📊 DryRun 汇总：would-delete 1 | skipped 1 | requires-admin 1 | scope-excluded 1
+```
+
+报告导出：
+
+- `-ReportPath .\wipe-plan.json` → JSON（含版本、模式、作用域、汇总、模块明细、逐目标清单）
+- `-ReportPath .\wipe-plan.txt` → 文本（人读版）
+- 报告首尾均含“此文件含个人数据位置，请勿外发”提示
+- `-ReportPath` 仅能与 `-DryRun` 一起使用；单独使用会以退出码 4 中止
+
+DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现非法路径/枚举失败为 `2`。
+
+---
+
+## 模块选择与排除
+
+默认执行全部 21 个模块。可以按模块 ID 或完整名称选择/排除：
+
+```powershell
+# 只清临时文件、浏览器和开发工具 token
+.\PersonalDataWipe.ps1 -Modules M01,M07,M19
+
+# 全量但跳过 WSL 与微软账户终极清理
+.\PersonalDataWipe.ps1 -Exclude M20,M21
+
+# 名称匹配（完整名称，大小写不敏感）
+.\PersonalDataWipe.ps1 -Modules "临时文件与缓存（Temp/ThumbCache）"
+
+# 先预览选择结果
+.\PersonalDataWipe.ps1 -DryRun -Modules M01,M07 -Exclude M07
+```
+
+规则：
+
+- ID 大小写不敏感（`m01` 等同 `M01`）
+- `-Exclude` 优先于 `-Modules`
+- 非法名称会在确认前中止，打印错误与全部可用模块列表，退出码 `4`
+- 过滤后没有可执行模块同样退出码 `4`
+- 选择的模块仍按“从简单到困难”的固定顺序执行
+
+> 排除模块会造成状态不一致。例如排除 M10（网盘客户端）却执行 M20（DPAPI），网盘保存的加密 token 可能变成无法解密的残留。脚本不会强制阻止，但建议先 `-DryRun` 核对。
 
 ---
 
@@ -189,7 +289,7 @@ $env:WIPE_TEST_MODE = '1'
 
 ### 6. 执行完毕
 
-- 查看桌面日志 `PersonalDataWipe_<时间戳>.log`（含完整路径清单，核查后请删除）
+- 查看日志 `%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<时间戳>.log` 与同名 `.summary.json`（日志已脱敏，核查后请删除）
 - 建议重启电脑后再次以测试模式跑一遍确认
 
 ---
@@ -227,9 +327,9 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 示例输出：
 
 ```
-[#0001] [TEST][FOUND] C:\Users\xxx\AppData\Local\Temp\pub
+[#0001] [TEST][FOUND] %USERPROFILE%\AppData\Local\Temp\pub
 [#0002] [TEST][REGFOUND] HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU
-[#0003] [TEST][LINK] C:\Users\xxx\Dropbox（junction/符号链接，仅删链接本身）
+[#0003] [TEST][LINK] %USERPROFILE%\Dropbox（junction/符号链接，仅删链接本身）
 [#0004] [SCOPE] 机器级目录（需 -SystemWide）: C:\ProgramData\Thunder Network
 ```
 
@@ -257,18 +357,46 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 
 ---
 
-## 日志位置
+## 日志位置与脱敏
 
-默认在当前用户桌面生成时间戳日志：
+默认日志目录已移出被清理范围：
 
 ```
-C:\Users\<你的用户名>\Desktop\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
+%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
+%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.summary.json
 ```
 
-- 可用 `-LogPath` 自定义
-- 日志通过 `Start-Transcript` 写入，包含每一次删除/跳过/失败/拒绝记录
-- **日志本身含完整个人数据路径清单**：核查后请自行删除，不要随意外发
-- 即使 Ctrl+C 中断，也会尽力关闭日志（不保证在所有宿主下成功）
+回退顺序：
+
+1. `-LogPath <path>` 指定的目录
+2. `%ProgramData%\PersonalDataWipe\Logs`
+3. `%PUBLIC%\PersonalDataWipe\Logs`
+4. `%TEMP%\PersonalDataWipe\Logs`
+
+如果日志路径正好位于某个删除目标内，脚本会输出 `[PROTECT]` 并跳过该目标，避免“自己删自己的日志”。
+
+### 脱敏策略
+
+- `Write-Log` 在写屏前统一脱敏，因此 `Start-Transcript` 捕获到的内容也是脱敏后的
+- 用户名 → `<USER>`
+- 当前用户 SID / 任何 `S-1-5-*` SID → `<SID>`
+- 当前用户目录 → `%USERPROFILE%`
+- 机器名 → `<HOST>`
+- 凭据管理器只记录条目数量，**不记录 Target 值**
+- 正常结束后会对 transcript 文件再做一次脱敏，覆盖 `Start-Transcript` 自动写入的头部（用户名/机器名）
+- 同时写出 `*.summary.json`：版本、模式、模块级删除/计划/失败/跳过/耗时、错误表；内容同样脱敏
+
+### `-NoTranscript`
+
+```powershell
+.\PersonalDataWipe.ps1 -NoTranscript
+```
+
+- 不启动 `Start-Transcript`
+- 仍写入 `*.summary.json` 结构化摘要
+- 适合不愿在磁盘留下完整控制台记录的场景
+
+**边界说明**：`Start-Transcript` 的头部由 PowerShell 宿主直接写入，脚本只能在正常结束后二次脱敏；如果进程被强制结束、断电或宿主未刷新文件，尾部/头部可能保留原始用户名或机器名。任何日志/摘要都仍可能包含目标路径（已替换用户目录与 SID），核查后请自行删除。
 
 ---
 
@@ -276,7 +404,7 @@ C:\Users\<你的用户名>\Desktop\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 全部成功（或测试模式扫描完成） |
+| 0 | 全部成功（或测试/DryRun 扫描完成） |
 | 2 | 存在失败项（见日志错误表） |
 | 3 | 用户取消，或 `-NonInteractive` 未配合 `-Yes` |
 | 4 | 前置检查失败（未提权、参数冲突等） |
@@ -314,25 +442,25 @@ C:\Users\<你的用户名>\Desktop\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
 ### 已知限制
 
 - 长路径（>260 字符）在未启用 `LongPathsEnabled` 的系统上可能删除失败，会记为 `[FAIL]`
-- PowerShell 7 下 WinRT `PasswordVault` 不可用，脚本会打印警告并跳过（其余功能正常）
+- PowerShell 7 下 WinRT `PasswordVault` 不可用，脚本会打印警告并跳过（其余功能正常）；Windows PowerShell 5.1 下该功能可用
+- PowerShell 7 的 `Get-AppxPackage` / 注册表 provider 行为与 5.1 略有差异，CI 已在两个版本上分别运行 Pester
 - `cmdkey /list` 与 `wevtutil el` 的输出解析依赖系统语言；解析不到时会告警而不是静默成功
 - 目录 junction / 符号链接只删除链接本身，不会递归到链接目标（目标数据会保留）
+- `Start-Transcript` 只能做事后脱敏；强制结束进程/断电时头部可能保留原始用户名或机器名（见“日志位置与脱敏”的边界说明）
 
 ---
 
-## 从 1.x / 6.0 升级到 2.0.0
+## 从 1.x / 6.0 / 2.0 升级到 2.1.0
 
-**这是一次破坏性（行为变更）升级，请先读完本节：**
+2.1.0 保持 2.0.0 的默认作用域与安全边界，新增可核对、可选择、隐私日志与发布校验。
 
-1. **默认作用域变小**：旧版本会清理所有 HKU SID、所有磁盘（含 U 盘）的回收站、`%ProgramData%` 机器级目录。2.0.0 默认只处理当前用户。如需旧行为，显式加：
-   ```powershell
-   .\PersonalDataWipe.ps1 -AllUsers -IncludeOtherDrives -IncludeRemovable -SystemWide
-   ```
-2. **测试模式更严格**：旧版测试模式仍会强杀进程、关闭 Office 文档；2.0.0 测试模式零副作用。
-3. **`WIPE_TEST_MODE` 取值变化**：只有 `1/true/yes/on` 会开启测试模式；其他非空值会**警告并按真实清理流程运行**。如果之前用的是 `'True'` 这类写法，现在同样有效；如果是 `'yes '` 也能识别；但 `'2'` 之类不再被当作"开启"。
-4. **退出码变化**：旧版取消返回 0，现在返回 3；有失败项返回 2。批处理 / 计划任务请按新契约调整。
-5. **Appx 不再使用 `-AllUsers`**：即使指定 `-AllUsers`，Appx 重置也只处理当前用户并打印阻止说明（避免其他账户永久丢包）。
-6. **新增 `-NonInteractive`**：无 TTY 环境请使用 `-NonInteractive -Yes`，否则 `Read-Host` 会阻塞。
+1. **新增 `-DryRun` / `-ReportPath`**：先计划、再执行；`-DryRun` 零副作用并输出四种状态。
+2. **新增 `-Modules` / `-Exclude`**：按 ID 或名称选择模块；非法名称退出码 4。
+3. **日志默认位置变化**：从桌面移到 `%ProgramData%\PersonalDataWipe\Logs`，并增加 `<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>` 脱敏与 `*.summary.json`。
+4. **新增 `-NoTranscript`**：不写 transcript，仍保留脱敏摘要。
+5. **`-AllUsers` 语义明确**：参数整体可用（注册表/回收站），仅 Appx 的 `-AllUsers` 路径继续被阻止；文件侧仍不清理其他用户 profile。
+6. **CI 双版本矩阵**：Windows PowerShell 5.1 + PowerShell 7 分别做语法解析与 Pester 5；发布附 `SHA256SUMS.txt`。
+7. **2.0.0 的行为变更仍然有效**：默认作用域收紧、测试模式零副作用、退出码 `0/2/3/4`、`-NonInteractive` 需配合 `-Yes`。
 
 ---
 
@@ -342,11 +470,14 @@ C:\Users\<你的用户名>\Desktop\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
 
 - 测试模式解析（含 fail-safe 取值表）
 - 路径边界（`.`、相对路径、盘符根、系统目录、通配符、上跳、junction）
-- 默认作用域与 `-AllUsers` / `-SystemWide` / `-IncludeOtherDrives` 开关
-- 进程终止跳过（测试模式 / 未开启进程终止）
+- 默认作用域与 `-AllUsers` / `-SystemWide` / `-IncludeOtherDrives` / `-IncludeRemovable` 开关
+- `-Modules` / `-Exclude` 选择、名称匹配、非法名称与排除优先
+- `-DryRun` 目标记录、四种状态、JSON/文本报告导出
+- 日志路径候选、`-NoTranscript`、脱敏函数与结构化摘要
+- 进程终止跳过（测试模式 / DryRun / 未开启进程终止）
 - 退出码与统计口径（Planned / Deleted / Failed / Skipped）
 - Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）
-- 入口守卫与模块注册一致性
+- 入口守卫、`$MyInvocation.InvocationName` 在 `-File` 与 dot-source 下的行为
 - 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用）
 - 版本号一致性（脚本 / VERSION / README）
 
@@ -358,7 +489,19 @@ Import-Module Pester
 Invoke-Pester ./tests
 ```
 
-CI：`.github/workflows/ci.yml` 在 `windows-latest` 上做 PowerShell 语法解析 + 运行 Pester。
+CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.1）与 `pwsh`（7）矩阵，分别执行语法解析与 Pester 5。**CI 只做解析、dot-source 与 mock 测试，不执行真实清理**。
+
+发布产物：
+
+- `SHA256SUMS.txt` 覆盖 `PersonalDataWipe.ps1`、`README.md`、`VERSION`
+- tag `v*` 触发 Release，自动上传 `SHA256SUMS.txt` 与脚本/文档
+- 校验方法（Windows PowerShell）：
+
+```powershell
+Get-FileHash .\PersonalDataWipe.ps1 -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+# 对比哈希值；校验和只防传输损坏，不防篡改
+```
 
 ---
 
@@ -382,7 +525,15 @@ A: 说明该目标超出默认作用域（其他用户 / 其他磁盘 / 机器�
 
 ### Q: 可以选择只跑某些模块吗？
 
-A: 当前版本仍是统一执行 21 个模块。可按需先用测试模式核对目标范围，再执行真实清理。
+A: 可以。用 `-Modules M01,M07` 选择、`-Exclude M20,M21` 排除（支持 ID 或完整名称）；非法名称会打印可用列表并以退出码 4 中止。建议先加 `-DryRun` 核对选择结果。
+
+### Q: 怎么先看会删什么、但不真的删？
+
+A: 用 `-DryRun`。它不会删除/写注册表/停服务/杀进程/启动 WSL，输出每个目标的 `would-delete / skipped / requires-admin / scope-excluded` 状态与汇总；加 `-ReportPath .\wipe-plan.json` 可导出计划。
+
+### Q: 日志里会不会泄露用户名或路径？
+
+A: 默认日志已移到 `%ProgramData%\PersonalDataWipe\Logs`，并对用户名、SID、用户目录、机器名做脱敏（`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），凭据只记录数量。`Start-Transcript` 头部的强杀场景无法保证完全脱敏，详见“日志位置与脱敏”的边界说明。
 
 ### Q: 会不会删除系统文件导致 Windows 崩溃？
 
@@ -406,19 +557,27 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 
 ### 入口结构
 
-- 顶层 `param()` 声明全部参数
+- 顶层 `param()` 声明全部参数（含 `-DryRun` / `-Modules` / `-Exclude` / `-NoTranscript` / `-ReportPath`）
 - 全部可执行业务位于 `Start-PersonalDataWipe`
 - 文件末尾 `if ($MyInvocation.InvocationName -ne '.') { exit (Start-PersonalDataWipe @PSBoundParameters) }`
 - dot-source（`. .\PersonalDataWipe.ps1`）只定义函数，不校验管理员、不读输入、不删除
+- CI 在 Windows PowerShell 5.1 与 PowerShell 7 下分别验证该守卫：`-File` 执行入口，dot-source 不执行
 
 ### 安全辅助函数
 
 | 函数 | 职责 |
 |---|---|
 | `Resolve-WipeTestMode` | 测试模式取值解析（fail-safe） |
+| `Resolve-WipeModuleSelection` | `-Modules` / `-Exclude` 选择（ID/名称、非法项） |
 | `Get-NormalizedTargetPath` | 路径规范化（拒绝相对路径 / 通配符 / 上跳） |
 | `Test-TargetPathAllowed` | 路径边界断言（白名单根 + 系统目录拒绝） |
 | `Test-RegistryPathAllowed` | 注册表作用域断言（默认 HKCU） |
+| `Protect-WipeText` | 日志/摘要脱敏（用户名、SID、用户目录、机器名） |
+| `Get-WipeLogPathCandidates` | 默认日志目录候选（ProgramData → Public → Temp） |
+| `Test-ProtectedWipeArtifact` | 防止删除当前日志/报告所在路径 |
+| `Add-DryRunTarget` | DryRun 目标记录（模块/目标/动作/状态） |
+| `Export-WipeDryRunReport` | JSON/文本计划报告导出 |
+| `Write-WipeSummaryFile` | 脱敏结构化摘要 |
 | `Remove-PathSafe` | 断言 + junction 防护 + 3 次重试删除 |
 | `Remove-RegistryKey` | 注册表键删除（`-LiteralPath` 语义） |
 | `Remove-PathWildcard` | 通配符删除（父目录先过断言） |

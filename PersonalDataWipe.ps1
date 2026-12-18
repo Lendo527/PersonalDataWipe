@@ -52,9 +52,37 @@
 
 .PARAMETER TestMode
     强制进入测试模式（等价于 WIPE_TEST_MODE=1）。
+    测试模式：零副作用扫描，保留兼容的 [TEST] 控制台输出与 transcript 日志。
+
+.PARAMETER DryRun
+    计划模式：零副作用枚举当前作用域内会处理的目标，输出
+    模块/目标/动作/状态（would-delete / skipped / requires-admin / scope-excluded）
+    与汇总。不启动 transcript、不写真实日志、不停止服务、不终止进程、
+    不修改 Appx、不启动 WSL 发行版。可与 -TestMode 组合（组合时仍不写 transcript）。
+
+.PARAMETER ReportPath
+    与 -DryRun 配合，把计划导出为 JSON（扩展名 .json）或文本（其他扩展名）。
+    报告含个人数据位置，请勿外发。
+
+.PARAMETER Modules
+    只执行指定模块，按模块 ID（M01）或完整名称匹配，逗号分隔或重复传参。
+    默认执行全部 21 个模块。
+
+.PARAMETER Exclude
+    排除指定模块，按模块 ID 或完整名称匹配。排除优先于 -Modules。
+
+.PARAMETER NoTranscript
+    不启动 Start-Transcript；仍会在日志目录写入脱敏的结构化 JSON 摘要。
 
 .PARAMETER LogPath
-    自定义日志路径。默认写入当前用户桌面。
+    自定义日志路径。默认写入 %ProgramData%\PersonalDataWipe\Logs，
+    无写权限时依次回退到 %PUBLIC%\PersonalDataWipe\Logs、临时目录。
+
+.EXAMPLE
+    .\PersonalDataWipe.ps1 -DryRun -ReportPath .\wipe-plan.json
+
+.EXAMPLE
+    .\PersonalDataWipe.ps1 -DryRun -Modules M01,M07 -Exclude M07
 
 .EXAMPLE
     $env:WIPE_TEST_MODE='1'; .\PersonalDataWipe.ps1
@@ -78,13 +106,18 @@ param(
     [switch]$NonInteractive,
     [switch]$Yes,
     [switch]$TestMode,
+    [switch]$DryRun,
+    [string]$ReportPath,
+    [string[]]$Modules,
+    [string[]]$Exclude,
+    [switch]$NoTranscript,
     [string]$LogPath
 )
 
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.0.0"
+$script:Version = "2.1.0"
 $script:BuildDate = "2026-12-18"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -99,6 +132,12 @@ $script:Stats = @{ Deleted = 0; Planned = 0; Failed = 0; Skipped = 0; ProcessesK
 $script:ModuleStats = @{}
 $script:OpCounter = 0
 $script:TestMode = $false
+$script:TestModeExplicit = $false
+$script:DryRun = $false
+$script:DryRunTargets = @()
+$script:CurrentModule = $null
+$script:ReportPath = $null
+$script:SummaryFile = $null
 $script:IsAdministrator = $false
 $script:CurrentUserSid = $null
 $script:TranscriptActive = $false
@@ -111,6 +150,9 @@ $script:Options = @{
     IncludeVss         = [bool]$IncludeVss
     NonInteractive     = [bool]$NonInteractive
     AutoConfirm        = [bool]$Yes
+    DryRun             = [bool]$DryRun
+    NoTranscript       = [bool]$NoTranscript
+    ReportPath         = $ReportPath
 }
 $script:AllowedPathRoots = @()
 $script:DisabledMachineRoots = @()
@@ -157,6 +199,9 @@ function New-WipeOptions {
         [switch]$IncludeVss,
         [switch]$NonInteractive,
         [switch]$Yes,
+        [switch]$DryRun,
+        [switch]$NoTranscript,
+        [string]$ReportPath,
         [bool]$TestModeEnabled = $false
     )
     return @{
@@ -168,8 +213,11 @@ function New-WipeOptions {
         IncludeVss         = [bool]$IncludeVss
         NonInteractive     = [bool]$NonInteractive
         AutoConfirm        = [bool]$Yes
-        # 测试模式下一律不终止进程
-        AllowProcessStop   = -not $TestModeEnabled
+        DryRun             = [bool]$DryRun
+        NoTranscript       = [bool]$NoTranscript
+        ReportPath         = $ReportPath
+        # 测试模式 / 计划模式下一律不终止进程
+        AllowProcessStop   = -not ($TestModeEnabled -or $DryRun)
     }
 }
 
@@ -184,6 +232,341 @@ function Get-WipeExitCode {
     if ($Cancelled) { return 3 }
     if ($Failed -gt 0) { return 2 }
     return 0
+}
+
+# 解析 -Modules / -Exclude（纯函数）：按模块 ID 或完整名称匹配，大小写不敏感
+# 返回 @{ Selected; Invalid }；Invalid 非空时由入口中止并打印可用列表
+function Resolve-WipeModuleSelection {
+    param(
+        [object[]]$AllModules = @(),
+        [string[]]$Include = @(),
+        [string[]]$Exclude = @()
+    )
+    $all = @($AllModules)
+    $selected = @($all)
+    $invalid = @()
+
+    $includeTokens = @($Include | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($includeTokens.Count -gt 0) {
+        $selected = @()
+        foreach ($token in $includeTokens) {
+            $needle = $token
+            $matched = @($all | Where-Object { $_.Id -ieq $needle -or $_.Name -ieq $needle })
+            if ($matched.Count -eq 0) {
+                $invalid += $needle
+                continue
+            }
+            foreach ($module in $matched) {
+                if (-not ($selected | Where-Object { $_.Id -eq $module.Id })) {
+                    $selected += $module
+                }
+            }
+        }
+    }
+
+    foreach ($token in @($Exclude | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+        $needle = $token
+        $matched = @($all | Where-Object { $_.Id -ieq $needle -or $_.Name -ieq $needle })
+        if ($matched.Count -eq 0) {
+            $invalid += $needle
+            continue
+        }
+        $matchedIds = @($matched | ForEach-Object { $_.Id })
+        $selected = @($selected | Where-Object { $matchedIds -notcontains $_.Id })
+    }
+
+    return [pscustomobject]@{
+        Selected = @($selected)
+        Invalid  = @($invalid)
+    }
+}
+
+# 日志/报告脱敏（纯函数）：用户名、SID、用户目录、机器名替换为占位符
+function Protect-WipeText {
+    param(
+        [string]$Text,
+        [string]$UserName = $env:USERNAME,
+        [string]$UserProfile = $env:USERPROFILE,
+        [string]$UserSid = $script:CurrentUserSid,
+        [string]$ComputerName = $env:COMPUTERNAME
+    )
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $result = $Text
+    if ($UserProfile) {
+        $result = [regex]::Replace($result, [regex]::Escape($UserProfile), '%USERPROFILE%', 'IgnoreCase')
+    }
+    if ($UserSid) {
+        $result = [regex]::Replace($result, [regex]::Escape($UserSid), '<SID>', 'IgnoreCase')
+    }
+    $result = [regex]::Replace($result, 'S-1-5-\d+(?:-\d+)+', '<SID>')
+    if ($ComputerName) {
+        $result = [regex]::Replace($result, '(?i)\b' + [regex]::Escape($ComputerName) + '\b', '<HOST>')
+    }
+    if ($UserName) {
+        $result = [regex]::Replace($result, '(?i)\b' + [regex]::Escape($UserName) + '\b', '<USER>')
+    }
+    # 兜底：任意 C:\Users\<名字> 形式都折叠为 <USER>
+    $result = [regex]::Replace($result, '(?i)([A-Za-z]:\\Users\\)([^\\\s"''<>]+)', '$1<USER>')
+    return $result
+}
+
+# 默认日志目录候选（纯函数）：机器级优先，其次公共目录，最后临时目录
+function Get-WipeLogPathCandidates {
+    param(
+        [string]$ProgramData = $env:ProgramData,
+        [string]$Public = $env:PUBLIC,
+        [string]$Temp = $env:TEMP
+    )
+    $candidates = @()
+    if ($ProgramData) { $candidates += (Join-Path $ProgramData 'PersonalDataWipe\Logs') }
+    if ($Public) { $candidates += (Join-Path $Public 'PersonalDataWipe\Logs') }
+    if ($Temp) { $candidates += (Join-Path $Temp 'PersonalDataWipe\Logs') }
+    return @($candidates)
+}
+
+# 首选日志文件路径（纯函数）：-LogPath 覆盖优先，否则用第一个默认候选目录
+function Get-PreferredWipeLogPath {
+    param(
+        [string]$Override,
+        [string]$TimeStamp = (Get-Date -Format 'yyyyMMdd_HHmmss'),
+        [string]$ProgramData = $env:ProgramData,
+        [string]$Public = $env:PUBLIC,
+        [string]$Temp = $env:TEMP
+    )
+    $fileName = "PersonalDataWipe_{0}.log" -f $TimeStamp
+    if (-not [string]::IsNullOrWhiteSpace($Override)) { return $Override }
+    $candidates = @(Get-WipeLogPathCandidates -ProgramData $ProgramData -Public $Public -Temp $Temp)
+    if ($candidates.Count -eq 0) { return $null }
+    return (Join-Path $candidates[0] $fileName)
+}
+
+# 实际可写日志路径（有副作用：创建目录 + 写探针），失败时依次回退
+function Resolve-WipeWritableLogPath {
+    param(
+        [string]$PreferredPath,
+        [string]$FileName,
+        [string[]]$CandidateDirectories = @()
+    )
+    $directories = @()
+    if ($PreferredPath) {
+        $parent = Split-Path -Parent $PreferredPath
+        if ($parent) { $directories += $parent }
+        if (-not $FileName) { $FileName = Split-Path -Leaf $PreferredPath }
+    }
+    foreach ($dir in @($CandidateDirectories)) {
+        if ($dir) { $directories += $dir }
+    }
+    $directories = @($directories | Select-Object -Unique)
+    if (-not $FileName) { $FileName = "PersonalDataWipe_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss') }
+    foreach ($dir in $directories) {
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+            }
+            $probe = Join-Path $dir ('.wipe-write-test-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+            [IO.File]::WriteAllText($probe, '')
+            [IO.File]::Delete($probe)
+            return (Join-Path $dir $FileName)
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
+# 判断目标是否会覆盖当前日志 / 计划报告 / 摘要文件（含父目录与子路径）
+function Test-ProtectedWipeArtifact {
+    param([string]$Path)
+    $target = Get-NormalizedTargetPath -Path $Path
+    if (-not $target) { return $false }
+    foreach ($artifact in @($script:LogFile, $script:ReportPath, $script:SummaryFile)) {
+        if ([string]::IsNullOrWhiteSpace($artifact)) { continue }
+        $artifactFull = Get-NormalizedTargetPath -Path $artifact
+        if (-not $artifactFull) { continue }
+        if ($target -ieq $artifactFull) { return $true }
+        if (Test-PathUnderRoot -FullPath $artifactFull -Root $target) { return $true }
+        if (Test-PathUnderRoot -FullPath $target -Root $artifactFull) { return $true }
+    }
+    return $false
+}
+
+# DryRun 状态汇总（纯函数）
+function Get-DryRunSummary {
+    param([object[]]$Targets = @())
+    $statuses = @{
+        'would-delete'   = 0
+        'skipped'        = 0
+        'requires-admin' = 0
+        'scope-excluded' = 0
+    }
+    foreach ($target in @($Targets)) {
+        if ($target -and $statuses.ContainsKey([string]$target.Status)) {
+            $statusKey = [string]$target.Status
+            $statuses[$statusKey] = $statuses[$statusKey] + 1
+        }
+    }
+    return [pscustomobject]@{
+        Total          = @($Targets).Count
+        WouldDelete    = $statuses['would-delete']
+        Skipped        = $statuses['skipped']
+        RequiresAdmin  = $statuses['requires-admin']
+        ScopeExcluded  = $statuses['scope-excluded']
+    }
+}
+
+function Get-WipeRunModeText {
+    if ($script:DryRun -and $script:TestModeExplicit) { return 'dry-run+test-mode' }
+    if ($script:DryRun) { return 'dry-run' }
+    if ($script:TestMode) { return 'test-mode' }
+    return 'real'
+}
+
+function Write-WipeUtf8File {
+    param([string]$Path, [string]$Content)
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($Path, $Content, $encoding)
+}
+
+# 生成 DryRun 计划报告（JSON 或文本），返回规范化后的绝对路径
+function Export-WipeDryRunReport {
+    param(
+        [string]$Path,
+        [object[]]$Targets = $null,
+        [object[]]$Modules = @()
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    if ($null -eq $Targets) { $Targets = @($script:DryRunTargets) }
+    $total = @($Targets).Count
+    $summary = Get-DryRunSummary -Targets $Targets
+    $scope = [pscustomobject]@{
+        AllUsers           = [bool]$script:Options.AllUsers
+        IncludeOtherDrives = [bool]$script:Options.IncludeOtherDrives
+        IncludeRemovable   = [bool]$script:Options.IncludeRemovable
+        SystemWide         = [bool]$script:Options.SystemWide
+        SecureErase        = [bool]$script:Options.SecureErase
+        IncludeVss         = [bool]$script:Options.IncludeVss
+        Administrator      = [bool]$script:IsAdministrator
+    }
+    $moduleRows = @()
+    foreach ($module in @($Modules)) {
+        $moduleTargets = @($Targets | Where-Object { $_.Module -eq $module.Id })
+        $moduleSummary = Get-DryRunSummary -Targets $moduleTargets
+        $moduleRows += [pscustomobject]@{
+            Id            = $module.Id
+            Name          = $module.Name
+            Total         = $moduleSummary.Total
+            WouldDelete   = $moduleSummary.WouldDelete
+            Skipped       = $moduleSummary.Skipped
+            RequiresAdmin = $moduleSummary.RequiresAdmin
+            ScopeExcluded = $moduleSummary.ScopeExcluded
+        }
+    }
+    $warning = '此文件含个人数据位置，请勿外发；核查后请删除。'
+    $plan = [pscustomobject]@{
+        Tool        = 'PersonalDataWipe'
+        Version     = $script:Version
+        GeneratedAt = (Get-Date).ToString('o')
+        Mode        = (Get-WipeRunModeText)
+        Warning     = $warning
+        Scope       = $scope
+        Summary     = $summary
+        Modules     = @($moduleRows)
+        Targets     = @($Targets | Select-Object Module, Target, Action, Status, Detail)
+    }
+
+    $resolved = $Path
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    } catch {
+        try { $resolved = [IO.Path]::GetFullPath($Path) } catch { }
+    }
+    $parent = Split-Path -Parent $resolved
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+    }
+
+    if ($resolved -match '(?i)\.json$') {
+        $json = $plan | ConvertTo-Json -Depth 8
+        Write-WipeUtf8File -Path $resolved -Content $json
+    } else {
+        $lines = New-Object System.Collections.ArrayList
+        [void]$lines.Add('# PersonalDataWipe DryRun Plan')
+        [void]$lines.Add(('版本: {0}  生成时间: {1}  模式: {2}' -f $plan.Version, $plan.GeneratedAt, $plan.Mode))
+        [void]$lines.Add('')
+        [void]$lines.Add('⚠️ ' + $warning)
+        [void]$lines.Add('')
+        [void]$lines.Add(('汇总: 总目标 {0} | would-delete {1} | skipped {2} | requires-admin {3} | scope-excluded {4}' -f `
+            $summary.Total, $summary.WouldDelete, $summary.Skipped, $summary.RequiresAdmin, $summary.ScopeExcluded))
+        [void]$lines.Add('')
+        foreach ($target in @($Targets)) {
+            [void]$lines.Add(('[{0}] {1} | {2} | {3} | {4}' -f $target.Module, $target.Status, $target.Action, $target.Target, $target.Detail))
+        }
+        [void]$lines.Add('')
+        [void]$lines.Add('⚠️ ' + $warning)
+        Write-WipeUtf8File -Path $resolved -Content (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
+    }
+    return $resolved
+}
+
+# 结构化运行摘要（脱敏后的模块统计 + 错误表）
+function Write-WipeSummaryFile {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $moduleRows = @()
+    foreach ($key in @($script:ModuleStats.Keys | Sort-Object)) {
+        $stat = $script:ModuleStats[$key]
+        $moduleRows += [pscustomobject]@{
+            Id      = $key
+            Deleted = $stat.Deleted
+            Planned = $stat.Planned
+            Failed  = $stat.Failed
+            Skipped = $stat.Skipped
+            Seconds = $stat.Seconds
+        }
+    }
+    $errors = @()
+    foreach ($errorRecord in @($script:ErrorRecords)) {
+        $errors += [pscustomobject]@{
+            Stage   = $errorRecord.Stage
+            Message = (Protect-WipeText -Text $errorRecord.Message)
+            Time    = $errorRecord.Time
+        }
+    }
+    $summary = [pscustomobject]@{
+        Tool        = 'PersonalDataWipe'
+        Version     = $script:Version
+        GeneratedAt = (Get-Date).ToString('o')
+        Mode        = (Get-WipeRunModeText)
+        Totals      = [pscustomobject]@{
+            Deleted         = $script:Stats.Deleted
+            Planned         = $script:Stats.Planned
+            Failed          = $script:Stats.Failed
+            Skipped         = $script:Stats.Skipped
+            ProcessesKilled = $script:Stats.ProcessesKilled
+            LinksSkipped    = $script:Stats.LinksSkipped
+        }
+        Modules     = @($moduleRows)
+        Errors      = @($errors)
+    }
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+    }
+    Write-WipeUtf8File -Path $Path -Content ($summary | ConvertTo-Json -Depth 6)
+    return $Path
+}
+
+# 正常结束后对 transcript 做二次脱敏（Start-Transcript 头部由宿主写入，只能事后处理）
+function Update-WipeTranscriptRedaction {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $redacted = Protect-WipeText -Text $text
+        if ($redacted -ne $text) {
+            Write-WipeUtf8File -Path $Path -Content $redacted
+        }
+    } catch { }
 }
 
 # 把路径规范化为绝对路径字符串；相对路径 / 通配符 / 上跳 / 非法字符一律返回 $null
@@ -429,6 +812,12 @@ function Initialize-WipeState {
     $script:TestMode = $TestModeEnabled
     $script:Options = $Options
     $script:TranscriptActive = $false
+    $script:TestModeExplicit = $false
+    $script:DryRun = [bool]($Options.ContainsKey('DryRun') -and $Options.DryRun)
+    $script:DryRunTargets = @()
+    $script:CurrentModule = $null
+    $script:SummaryFile = $null
+    if ($Options.ContainsKey('ReportPath')) { $script:ReportPath = $Options.ReportPath } else { $script:ReportPath = $null }
     $script:IsAdministrator = Test-IsAdministrator
     $script:CurrentUserSid = Get-CurrentUserSid
 
@@ -455,18 +844,40 @@ function Initialize-WipeState {
 
     if ($script:LogPathOverride) {
         $script:LogFile = $script:LogPathOverride
+    } elseif ($script:DryRun) {
+        # DryRun 不写 transcript / 真实日志；报告由 -ReportPath 显式指定
+        $script:LogFile = $null
     } else {
-        $script:LogFile = Join-Path $env:USERPROFILE ("Desktop\PersonalDataWipe_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        $script:LogFile = Get-PreferredWipeLogPath -Override $null
     }
 }
 
-# ========== 辅助：错误收集 ==========
+# ========== 辅助：错误收集（写入前脱敏）==========
 function Add-ErrorItem {
     param([string]$Stage, [string]$Message)
     $script:ErrorRecords += [PSCustomObject]@{
-        Stage   = $Stage
-        Message = $Message
+        Stage   = (Protect-WipeText -Text $Stage)
+        Message = (Protect-WipeText -Text $Message)
         Time    = (Get-Date -Format "HH:mm:ss")
+    }
+}
+
+# ========== 辅助：DryRun 目标记录 ==========
+function Add-DryRunTarget {
+    param(
+        [string]$Target,
+        [string]$Action,
+        [string]$Status = 'would-delete',
+        [string]$Detail = ''
+    )
+    if (-not $script:DryRun) { return }
+    $module = if ($script:CurrentModule) { $script:CurrentModule } else { 'Unknown' }
+    $script:DryRunTargets += [PSCustomObject]@{
+        Module = $module
+        Target = $Target
+        Action = $Action
+        Status = $Status
+        Detail = $Detail
     }
 }
 
@@ -481,7 +892,8 @@ function Write-Log {
         "Error"   { "Red" }
         default   { "White" }
     }
-    Write-Host $Message -ForegroundColor $color
+    # Start-Transcript 会捕获宿主输出，因此在写屏前统一脱敏
+    Write-Host (Protect-WipeText -Text $Message) -ForegroundColor $color
 }
 
 # ========== 辅助：模块进度头 ==========
@@ -523,6 +935,20 @@ function Stop-ProcessAndWait {
         [int]$PollIntervalMs = 500
     )
     if (-not $ProcessNames -or $ProcessNames.Count -eq 0) { return $true }
+    if ($script:DryRun) {
+        # DryRun 额外做只读进程枚举，报告里区分“会终止”和“未运行”
+        $running = @()
+        foreach ($name in $ProcessNames) {
+            if (Get-Process -Name $name -ErrorAction SilentlyContinue) { $running += $name }
+        }
+        foreach ($name in $ProcessNames) {
+            if ($running -contains $name) {
+                Add-DryRunTarget -Target $name -Action 'StopProcess' -Status 'would-delete'
+            } else {
+                Add-DryRunTarget -Target $name -Action 'StopProcess' -Status 'skipped' -Detail 'not-running'
+            }
+        }
+    }
     if ($script:TestMode) {
         Write-Log "  [TEST] 将终止进程: $($ProcessNames -join ', ')（测试模式不执行）" -Level "Warning"
         return $null
@@ -594,6 +1020,7 @@ function Remove-PathSafe {
     )
     # 空路径不递增 OpCounter，避免日志序号跳号
     if ([string]::IsNullOrWhiteSpace($Path)) {
+        Add-DryRunTarget -Target '<empty>' -Action 'DeletePath' -Status 'skipped' -Detail 'empty-path'
         $script:Stats.Skipped++
         return $false
     }
@@ -605,17 +1032,31 @@ function Remove-PathSafe {
     if (-not $verdict.Allowed) {
         if ($verdict.Reason -like 'Scope:*') {
             Write-Log "  $opId [SCOPE] $($verdict.Message): $Path" -Level "Warning"
+            Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status 'scope-excluded' -Detail $verdict.Message
             $script:Stats.Skipped++
         } else {
             Write-Log "  $opId [REJECT] $($verdict.Message): $Path" -Level "Error"
+            Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status 'skipped' -Detail $verdict.Message
             Add-ErrorItem -Stage $Stage -Message "拒绝非法路径（$($verdict.Message)）: $Path"
             $script:Stats.Failed++
         }
         return $false
     }
     $Path = $verdict.FullPath
+    if (Test-ProtectedWipeArtifact -Path $Path) {
+        Write-Log "  $opId [PROTECT] 跳过当前日志/报告所在路径: $Path" -Level "Warning"
+        Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status 'skipped' -Detail 'protected-log-or-report'
+        $script:Stats.Skipped++
+        return $false
+    }
+    $targetStatus = 'would-delete'
+    if (-not $script:IsAdministrator -and $Path -match '(?i)\\\$Recycle\.Bin\\' -and
+        $script:CurrentUserSid -and ($Path -notmatch [regex]::Escape($script:CurrentUserSid))) {
+        $targetStatus = 'requires-admin'
+    }
     if (-not (Test-Path -LiteralPath $Path)) {
         Write-Log "  $opId [SKIP] 路径不存在: $Path" -Level "Info"
+        Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status 'skipped' -Detail 'not-found'
         $script:Stats.Skipped++
         return $false
     }
@@ -626,6 +1067,7 @@ function Remove-PathSafe {
     if ($isLink) {
         if ($script:TestMode) {
             Write-Log "  $opId [TEST][LINK] $Path（junction/符号链接，仅删链接本身）" -Level "Warning"
+            Add-DryRunTarget -Target $Path -Action 'DeleteLink' -Status $targetStatus -Detail 'junction/symlink'
             $script:Stats.Planned++
             $script:Stats.LinksSkipped++
             return $true
@@ -646,6 +1088,7 @@ function Remove-PathSafe {
     # 测试模式：只报告不删除
     if ($script:TestMode) {
         Write-Log "  $opId [TEST][FOUND] $Path" -Level "Warning"
+        Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status $targetStatus
         $script:Stats.Planned++
         return $true
     }
@@ -672,6 +1115,7 @@ function Remove-PathSafe {
 function Remove-RegistryKey {
     param([string]$Path, [string]$Stage = "Unknown")
     if ([string]::IsNullOrWhiteSpace($Path)) {
+        Add-DryRunTarget -Target '<empty>' -Action 'DeleteRegistryKey' -Status 'skipped' -Detail 'empty-path'
         $script:Stats.Skipped++
         return
     }
@@ -681,22 +1125,31 @@ function Remove-RegistryKey {
     if (-not $verdict.Allowed) {
         if ($verdict.Reason -like 'Scope:*') {
             Write-Log "  $opId [SCOPE] $($verdict.Message): $Path" -Level "Warning"
+            Add-DryRunTarget -Target $Path -Action 'DeleteRegistryKey' -Status 'scope-excluded' -Detail $verdict.Message
             $script:Stats.Skipped++
         } else {
             Write-Log "  $opId [REJECT] $($verdict.Message): $Path" -Level "Error"
+            Add-DryRunTarget -Target $Path -Action 'DeleteRegistryKey' -Status 'skipped' -Detail $verdict.Message
             Add-ErrorItem -Stage $Stage -Message "拒绝非法注册表路径（$($verdict.Message)）: $Path"
             $script:Stats.Failed++
         }
         return
     }
     $Path = $verdict.FullPath
+    $targetStatus = 'would-delete'
+    if (-not $script:IsAdministrator -and $Path -match '(?i)(HKEY_USERS|^HKU[:\\])' -and
+        $script:CurrentUserSid -and ($Path -notmatch [regex]::Escape($script:CurrentUserSid))) {
+        $targetStatus = 'requires-admin'
+    }
     if (-not (Test-Path -LiteralPath $Path)) {
         Write-Log "  $opId [SKIP] 注册表不存在: $Path" -Level "Info"
+        Add-DryRunTarget -Target $Path -Action 'DeleteRegistryKey' -Status 'skipped' -Detail 'not-found'
         $script:Stats.Skipped++
         return
     }
     if ($script:TestMode) {
         Write-Log "  $opId [TEST][REGFOUND] $Path" -Level "Warning"
+        Add-DryRunTarget -Target $Path -Action 'DeleteRegistryKey' -Status $targetStatus
         $script:Stats.Planned++
         return
     }
@@ -715,6 +1168,7 @@ function Remove-RegistryKey {
 function Remove-PathWildcard {
     param([string]$Pattern, [string]$Stage = "Unknown")
     if ([string]::IsNullOrWhiteSpace($Pattern)) {
+        Add-DryRunTarget -Target '<empty>' -Action 'DeletePathWildcard' -Status 'skipped' -Detail 'empty-path'
         $script:Stats.Skipped++
         return
     }
@@ -724,6 +1178,7 @@ function Remove-PathWildcard {
         $script:OpCounter++
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
         Write-Log "  $opId [REJECT] 通配符模式非法: $Pattern" -Level "Error"
+        Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'skipped' -Detail 'invalid-pattern'
         Add-ErrorItem -Stage $Stage -Message "通配符模式非法: $Pattern"
         $script:Stats.Failed++
         return
@@ -734,9 +1189,11 @@ function Remove-PathWildcard {
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
         if ($parentVerdict.Reason -like 'Scope:*') {
             Write-Log "  $opId [SCOPE] $($parentVerdict.Message): $parent" -Level "Warning"
+            Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'scope-excluded' -Detail $parentVerdict.Message
             $script:Stats.Skipped++
         } else {
             Write-Log "  $opId [REJECT] $($parentVerdict.Message): $parent" -Level "Error"
+            Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'skipped' -Detail $parentVerdict.Message
             Add-ErrorItem -Stage $Stage -Message "通配符父目录非法（$($parentVerdict.Message)）: $parent"
             $script:Stats.Failed++
         }
@@ -747,6 +1204,7 @@ function Remove-PathWildcard {
         $script:OpCounter++
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
         Write-Log "  $opId [SKIP] 父目录不存在: $parent" -Level "Info"
+        Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'skipped' -Detail 'parent-not-found'
         $script:Stats.Skipped++
         return
     }
@@ -755,6 +1213,7 @@ function Remove-PathWildcard {
         $script:OpCounter++
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
         Write-Log "  $opId [SKIP] 无匹配: $Pattern" -Level "Info"
+        Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'skipped' -Detail 'no-match'
         $script:Stats.Skipped++
         return
     }
@@ -858,17 +1317,19 @@ function Invoke-M02RecycleBin {
             $deviceId = $disk.DeviceID
             if (-not $deviceId) { continue }
             $isSystemDrive = ($env:SystemDrive -and ($deviceId -eq $env:SystemDrive))
+            $rbPath = Join-Path $deviceId '$Recycle.Bin'
             if (-not $isSystemDrive) {
                 if ($disk.DriveType -eq 2 -and -not $script:Options.IncludeRemovable) {
                     Write-Log "  [SCOPE] 跳过可移动盘回收站 $deviceId（需 -IncludeRemovable）" -Level "Warning"
+                    Add-DryRunTarget -Target $rbPath -Action 'ClearRecycleBin' -Status 'scope-excluded' -Detail 'removable-drive（需 -IncludeRemovable）'
                     continue
                 }
                 if ($disk.DriveType -eq 3 -and -not $script:Options.IncludeOtherDrives) {
                     Write-Log "  [SCOPE] 跳过非系统盘回收站 $deviceId（需 -IncludeOtherDrives）" -Level "Warning"
+                    Add-DryRunTarget -Target $rbPath -Action 'ClearRecycleBin' -Status 'scope-excluded' -Detail 'other-drive（需 -IncludeOtherDrives）'
                     continue
                 }
             }
-            $rbPath = Join-Path $deviceId '$Recycle.Bin'
             if (-not (Test-Path -LiteralPath $rbPath)) { continue }
             $sidDirs = @()
             if ($script:Options.AllUsers) {
@@ -878,6 +1339,7 @@ function Invoke-M02RecycleBin {
                     Where-Object { $_.PSChildName -eq $script:CurrentUserSid })
             } else {
                 Write-Log "  [SKIP] 无法确定当前用户 SID，跳过 $rbPath" -Level "Warning"
+                Add-DryRunTarget -Target $rbPath -Action 'ClearRecycleBin' -Status 'skipped' -Detail 'current-user-sid-unknown'
                 $script:Stats.Skipped++
             }
             foreach ($sidDir in $sidDirs) {
@@ -918,6 +1380,7 @@ function Invoke-M03Traces {
         try { Set-Clipboard -Value "" -ErrorAction SilentlyContinue } catch { }
     } else {
         Write-Log "  [TEST] 将清空剪贴板" -Level "Warning"
+        Add-DryRunTarget -Target 'Clipboard' -Action 'ClearClipboard' -Status 'would-delete'
     }
     # Office 最近文档
     @("16.0", "15.0") | ForEach-Object {
@@ -1470,6 +1933,9 @@ function Invoke-M20MicrosoftUltimate {
     if ($script:TestMode) {
         if (Get-Process -Name "OneDrive" -ErrorAction SilentlyContinue) {
             Write-Log "  [TEST] 将终止 OneDrive 相关进程（测试模式不执行）" -Level "Warning"
+            Add-DryRunTarget -Target 'OneDrive' -Action 'StopProcess' -Status 'would-delete'
+        } else {
+            Add-DryRunTarget -Target 'OneDrive' -Action 'StopProcess' -Status 'skipped' -Detail 'not-running'
         }
     } elseif (Get-Process -Name "OneDrive" -ErrorAction SilentlyContinue) {
         $oneDriveStopped = Stop-ProcessAndWait -ProcessNames @("OneDrive", "OneDriveStandaloneUpdater", "FileCoAuth") -TimeoutSeconds 8
@@ -1483,6 +1949,15 @@ function Invoke-M20MicrosoftUltimate {
     $officeProcs = @("WINWORD","EXCEL","POWERPNT","OUTLOOK","ONENOTE","MSACCESS","ONENOTEM")
     if ($script:TestMode) {
         Write-Log "  [TEST] 将关闭 Office 进程: $($officeProcs -join ', ')（测试模式不执行 CloseMainWindow）" -Level "Warning"
+        if ($script:DryRun) {
+            foreach ($procName in $officeProcs) {
+                if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+                    Add-DryRunTarget -Target $procName -Action 'CloseProcessWindow' -Status 'would-delete'
+                } else {
+                    Add-DryRunTarget -Target $procName -Action 'CloseProcessWindow' -Status 'skipped' -Detail 'not-running'
+                }
+            }
+        }
     } else {
         $runningOffice = @()
         foreach ($procName in $officeProcs) {
@@ -1506,7 +1981,8 @@ function Invoke-M20MicrosoftUltimate {
     # 4. 预配应用（严格仅当前用户；-AllUsers 会让其他账户永久丢包，明确阻止）
     Write-Log "[M20.4] 重置预配应用（仅当前用户）..." "Step"
     if ($script:Options.AllUsers) {
-        Write-Log "  [SKIP] 已阻止 Appx 的 -AllUsers 路径：Remove-AppxPackage -AllUsers 后无法为其他账户重新注册" -Level "Warning"
+        Write-Log "  [SKIP] 已阻止 Appx 的 -AllUsers 路径：带 -AllUsers 的 Remove-AppxPackage 后无法为其他账户重新注册" -Level "Warning"
+        Add-DryRunTarget -Target 'Appx(-AllUsers)' -Action 'ResetAppx' -Status 'scope-excluded' -Detail 'blocked-by-design：会破坏其他账户包注册'
         Add-ErrorItem -Stage "M20.4 Appx" -Message "已阻止 -AllUsers 的 Appx 重置（会破坏其他账户的包注册）"
     }
     $appxPattern = '^(Microsoft\.(AccountsControl|AAD\.BrokerPlugin|WindowsCommunicationsApps|WindowsStore|MicrosoftEdge|Office\.Hub|OneDriveSync|SkypeApp|Teams|YourPhone|Windows\.CloudExperienceHost)|MSTeams)'
@@ -1531,6 +2007,7 @@ function Invoke-M20MicrosoftUltimate {
         }
         if ($script:TestMode) {
             Write-Log "  [TEST] 将重置（当前用户）: $($app.Name)" -Level "Warning"
+            Add-DryRunTarget -Target $app.Name -Action 'ResetAppx' -Status 'would-delete' -Detail 'current-user-only'
             $script:Stats.Planned++
             continue
         }
@@ -1567,8 +2044,18 @@ function Invoke-M20MicrosoftUltimate {
     $servicesStopped = $true
     if ($script:TestMode) {
         Write-Log "  [TEST] 将停止服务: $($wamServices -join ', ')（测试模式不执行）" -Level "Warning"
+        $serviceStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+        foreach ($serviceName in $wamServices) {
+            Add-DryRunTarget -Target $serviceName -Action 'StopService' -Status $serviceStatus
+        }
         if (-not $script:IsAdministrator) {
             Write-Log "  [TEST][NEEDS-ADMIN] 停止服务与写入 HKU 需要管理员权限，真实运行前请提权" -Level "Warning"
+        }
+        if ($script:Options.AllUsers) {
+            $hkuDefaultStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+            Add-DryRunTarget -Target 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -Action 'DeleteRegistryKey' -Status $hkuDefaultStatus
+        } else {
+            Add-DryRunTarget -Target 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -Action 'DeleteRegistryKey' -Status 'scope-excluded' -Detail '需 -AllUsers'
         }
         # 测试模式同样做只读枚举，保证测试目标集与真实运行一致
         try {
@@ -1579,12 +2066,17 @@ function Invoke-M20MicrosoftUltimate {
             }
             foreach ($sidPath in $sidPaths) {
                 $isCurrent = ($script:CurrentUserSid -and $sidPath.PSChildName -eq $script:CurrentUserSid)
+                $identityPath = "$($sidPath.PSPath)\Software\Microsoft\IdentityCRL"
                 if ($isCurrent) {
-                    Write-Log "  [TEST][REGFOUND] $($sidPath.PSPath)\Software\Microsoft\IdentityCRL（当前用户）" -Level "Warning"
+                    Write-Log "  [TEST][REGFOUND] $identityPath（当前用户）" -Level "Warning"
+                    Add-DryRunTarget -Target $identityPath -Action 'DeleteRegistryKey' -Status 'would-delete'
                 } elseif ($script:Options.AllUsers) {
-                    Write-Log "  [TEST][REGFOUND] $($sidPath.PSPath)\Software\Microsoft\IdentityCRL" -Level "Warning"
+                    Write-Log "  [TEST][REGFOUND] $identityPath" -Level "Warning"
+                    $otherUserStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+                    Add-DryRunTarget -Target $identityPath -Action 'DeleteRegistryKey' -Status $otherUserStatus
                 } else {
                     Write-Log "  [TEST][SCOPE] 其他用户 $($sidPath.PSChildName) 的 IdentityCRL（需 -AllUsers）" -Level "Warning"
+                    Add-DryRunTarget -Target $identityPath -Action 'DeleteRegistryKey' -Status 'scope-excluded' -Detail '需 -AllUsers'
                 }
                 $script:Stats.Planned++
             }
@@ -1676,17 +2168,21 @@ function Invoke-M20MicrosoftUltimate {
         $script:Stats.Skipped++
     }
     if ($script:TestMode) {
-        Write-Log "  [TEST] 将清空凭据管理器（约 $($credTargets.Count) 条，测试模式不执行删除）" -Level "Warning"
+        Write-Log "  [TEST] 将清空凭据管理器（约 $($credTargets.Count) 条，Target 已脱敏，测试模式不执行删除）" -Level "Warning"
+        $credStatus = if ($credTargets.Count -gt 0) { 'would-delete' } else { 'skipped' }
+        Add-DryRunTarget -Target '<CREDENTIAL_TARGETS>' -Action 'DeleteCredential' -Status $credStatus -Detail ("{0} 条（Target 已脱敏）" -f $credTargets.Count)
         $script:Stats.Planned += $credTargets.Count
     } else {
+        $credIndex = 0
         foreach ($target in $credTargets) {
+            $credIndex++
             $deleteResult = Invoke-NativeCommand -FilePath "cmdkey.exe" -Arguments @("/delete:$target")
             if ($deleteResult.Ok) {
-                Write-Log "  已删除凭据: $target"
+                Write-Log "  已删除凭据条目 #$credIndex（Target 已脱敏）"
                 $script:Stats.Deleted++
             } else {
-                Write-Log "  [FAIL] 凭据删除失败: $target（退出码 $($deleteResult.Code)）" -Level "Error"
-                Add-ErrorItem -Stage "M20.6 Cred" -Message "cmdkey /delete 失败: $target（退出码 $($deleteResult.Code)）"
+                Write-Log "  [FAIL] 凭据条目 #$credIndex 删除失败（Target 已脱敏，退出码 $($deleteResult.Code)）" -Level "Error"
+                Add-ErrorItem -Stage "M20.6 Cred" -Message "cmdkey /delete 失败：条目 #$credIndex（Target 已脱敏，退出码 $($deleteResult.Code)）"
                 $script:Stats.Failed++
             }
         }
@@ -1699,6 +2195,8 @@ function Invoke-M20MicrosoftUltimate {
         $all = @($vault.RetrieveAll())
         if ($script:TestMode) {
             Write-Log "  [TEST] 将清空 PasswordVault（$($all.Count) 条）" -Level "Warning"
+            $vaultStatus = if ($all.Count -gt 0) { 'would-delete' } else { 'skipped' }
+            Add-DryRunTarget -Target '<PASSWORDVAULT>' -Action 'ClearPasswordVault' -Status $vaultStatus -Detail ("{0} 条" -f $all.Count)
         } elseif ($all.Count -gt 0) {
             foreach ($c in $all) { try { $vault.Remove($c) } catch { } }
             Write-Log "  PasswordVault 已清空（$($all.Count) 条）"
@@ -1729,6 +2227,9 @@ function Invoke-M20MicrosoftUltimate {
         if (Test-Path -LiteralPath $ngcPath) {
             if ($script:TestMode) {
                 Write-Log "  [TEST] 将停止 NgcSvc 并删除 NGC 容器" -Level "Warning"
+                $ngcStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+                Add-DryRunTarget -Target 'NgcSvc' -Action 'StopService' -Status $ngcStatus
+                Add-DryRunTarget -Target $ngcPath -Action 'DeletePath' -Status $ngcStatus -Detail 'NGC 容器'
             } else {
                 try {
                     Stop-Service -Name "NgcSvc" -Force -ErrorAction SilentlyContinue
@@ -1741,16 +2242,20 @@ function Invoke-M20MicrosoftUltimate {
     } catch { Add-ErrorItem -Stage "M20.7 NGC" -Message $_.Exception.Message }
     # 8. 系统事件日志（清除动作本身会写入 1102/104 事件，属已知限制）
     Write-Log "[M20.8] 清理系统事件日志..." "Step"
+    $logs = @("Application", "Security", "System", "Setup", "ForwardedEvents", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational", "Windows PowerShell")
     if ($script:TestMode) {
         Write-Log "  [TEST] 将清理系统事件日志（测试模式不执行）" -Level "Warning"
         if (-not $script:IsAdministrator) {
             Write-Log "  [TEST][NEEDS-ADMIN] 清理事件日志需要管理员权限" -Level "Warning"
         }
+        $eventLogStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+        foreach ($logName in $logs) {
+            Add-DryRunTarget -Target $logName -Action 'ClearEventLog' -Status $eventLogStatus
+        }
         $script:Stats.Planned++
         Write-Log "[M20] 完成" "Success"
         return
     }
-    $logs = @("Application", "Security", "System", "Setup", "ForwardedEvents", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational", "Windows PowerShell")
     foreach ($logName in $logs) {
         # WevtUtil 是原生程序：Invoke-NativeCommand 会先复位再读取 $LASTEXITCODE
         $clearResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("cl", $logName)
@@ -1804,15 +2309,21 @@ function Invoke-M21WSL {
         }
     } catch { }
     if ($distros.Count -eq 0) {
-        # 回退：解析 wsl --list --quiet（UTF-16LE 输出，含 NUL 字符）
-        $listResult = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--list", "--quiet")
-        if ($listResult.Ok) {
-            $distros = @($listResult.Output | ForEach-Object {
-                ($_ -replace "`0", '' -replace "\uFEFF", '').Trim()
-            } | Where-Object { $_ -and $_.Length -gt 0 -and $_ -notmatch '^(NAME|名称)' -and $_ -notmatch 'distribution|发行版' })
+        if ($script:TestMode) {
+            # 测试 / 计划模式不调用 wsl（即使 --list 也可能触发 LxssManager），避免任何副作用
+            Write-Log "  [TEST] 注册表未枚举到 WSL 发行版；测试模式不调用 wsl.exe --list" -Level "Warning"
+            Add-DryRunTarget -Target 'wsl-distributions' -Action 'EnumerateWSL' -Status 'skipped' -Detail 'registry-empty-and-readonly-mode'
         } else {
-            Add-ErrorItem -Stage "M21" -Message "枚举 WSL 发行版失败（wsl --list 退出码 $($listResult.Code)）"
-            $script:Stats.Failed++
+            # 回退：解析 wsl --list --quiet（UTF-16LE 输出，含 NUL 字符）
+            $listResult = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--list", "--quiet")
+            if ($listResult.Ok) {
+                $distros = @($listResult.Output | ForEach-Object {
+                    ($_ -replace "`0", '' -replace "\uFEFF", '').Trim()
+                } | Where-Object { $_ -and $_.Length -gt 0 -and $_ -notmatch '^(NAME|名称)' -and $_ -notmatch 'distribution|发行版' })
+            } else {
+                Add-ErrorItem -Stage "M21" -Message "枚举 WSL 发行版失败（wsl --list 退出码 $($listResult.Code)）"
+                $script:Stats.Failed++
+            }
         }
     }
 
@@ -1847,8 +2358,10 @@ function Invoke-M21WSL {
             # 测试模式不调用 wsl（会启动发行版），只输出计划
             foreach ($t in $targets) {
                 Write-Log "    [TEST] 将删除: ~/$t" -Level "Warning"
+                Add-DryRunTarget -Target ("{0}:~/{1}" -f $distro, $t) -Action 'DeleteWslPath' -Status 'would-delete'
                 $script:Stats.Planned++
             }
+            Add-DryRunTarget -Target ("{0}:git-config" -f $distro) -Action 'ClearWslGitConfig' -Status 'would-delete'
             Write-Log "    [TEST] 将清理 git 全局凭证配置" -Level "Warning"
             continue
         }
@@ -1969,6 +2482,8 @@ function Invoke-SecureErase {
         if (-not $drive) { continue }
         if ($script:TestMode) {
             Write-Log "  [TEST] 将执行 cipher /w:$drive" -Level "Warning"
+            $cipherStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+            Add-DryRunTarget -Target $drive -Action 'WipeFreeSpace' -Status $cipherStatus -Detail 'cipher /w'
             continue
         }
         $result = Invoke-NativeCommand -FilePath "cipher.exe" -Arguments @("/w:$drive")
@@ -1989,6 +2504,8 @@ function Invoke-VolumeShadowCleanup {
     Write-Log "[VSS] 删除卷影副本..." "Step"
     if ($script:TestMode) {
         Write-Log "  [TEST] 将删除卷影副本（测试模式跳过）" -Level "Warning"
+        $vssStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
+        Add-DryRunTarget -Target $env:SystemDrive -Action 'DeleteShadowCopies' -Status $vssStatus -Detail 'vssadmin delete shadows'
         return
     }
     if ($script:Options.NonInteractive) {
@@ -2038,17 +2555,53 @@ function Start-PersonalDataWipe {
         [switch]$NonInteractive,
         [switch]$Yes,
         [switch]$TestMode,
+        [switch]$DryRun,
+        [string]$ReportPath,
+        [string[]]$Modules,
+        [string[]]$Exclude,
+        [switch]$NoTranscript,
         [string]$LogPath
     )
 
-    # ---------- 测试模式解析（fail-safe） ----------
+    # ---------- 参数组合校验 ----------
+    if ($ReportPath -and -not $DryRun) {
+        Write-Host "[ERROR] -ReportPath 仅与 -DryRun 配合使用（实际清理不生成计划报告）" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+
+    # ---------- 测试 / 计划模式解析（fail-safe） ----------
     $resolution = Resolve-WipeTestMode -EnvironmentValue $env:WIPE_TEST_MODE -ForceTestMode:$TestMode
+    if ($DryRun) {
+        # DryRun 始终只读；不因 WIPE_TEST_MODE 的旧取值给出“将进入真实清理”的误导警告
+        $resolution.Enabled = $true
+        $resolution.Warning = $null
+    }
+    $testModeExplicit = [bool]$TestMode -or ((-not $DryRun) -and [bool]$resolution.Enabled)
     $script:LogPathOverride = $LogPath
     $options = New-WipeOptions -AllUsers:$AllUsers -IncludeOtherDrives:$IncludeOtherDrives `
         -IncludeRemovable:$IncludeRemovable -SystemWide:$SystemWide -SecureErase:$SecureErase `
         -IncludeVss:$IncludeVss -NonInteractive:$NonInteractive -Yes:$Yes `
+        -DryRun:$DryRun -NoTranscript:$NoTranscript -ReportPath $ReportPath `
         -TestModeEnabled:$resolution.Enabled
     Initialize-WipeState -Options $options -TestModeEnabled $resolution.Enabled
+    $script:TestModeExplicit = $testModeExplicit
+
+    # ---------- 模块选择（默认全部；非法名称在确认前中止） ----------
+    $allModules = Get-WipeModuleList
+    $selection = Resolve-WipeModuleSelection -AllModules $allModules -Include $Modules -Exclude $Exclude
+    if ($selection.Invalid.Count -gt 0) {
+        Write-Host ("[ERROR] 未识别的模块名称/ID: {0}" -f ($selection.Invalid -join ', ')) -ForegroundColor Red
+        Write-Host "可用模块：" -ForegroundColor Yellow
+        foreach ($module in $allModules) {
+            Write-Host ("  {0}  {1}" -f $module.Id, $module.Name) -ForegroundColor Yellow
+        }
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+    $modules = @($selection.Selected)
+    if ($modules.Count -eq 0) {
+        Write-Host "[ERROR] -Modules / -Exclude 过滤后没有可执行的模块" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
 
     # ---------- 管理员校验 ----------
     if (-not $script:TestMode) {
@@ -2058,11 +2611,29 @@ function Start-PersonalDataWipe {
             return (Get-WipeExitCode -PrerequisiteFailed)
         }
     } elseif (-not $script:IsAdministrator) {
-        Write-Host "[TEST MODE] 当前未提权：管理员专属目标（Appx -AllUsers、其他用户注册表、事件日志等）将标记为「需管理员」，不会静默消失" -ForegroundColor Magenta
+        Write-Host "[READ-ONLY] 当前未提权：管理员专属目标（其他用户注册表、服务、事件日志等）将标记为 requires-admin，不会静默消失" -ForegroundColor Magenta
     }
 
     if ($resolution.Warning) {
         Write-Host "[WARN] $($resolution.Warning)" -ForegroundColor Red
+    }
+
+    # ---------- 日志路径解析（DryRun 不写 transcript / 真实日志） ----------
+    if ($script:ReportPath) {
+        try {
+            $script:ReportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:ReportPath)
+        } catch { }
+    }
+    if (-not $script:DryRun) {
+        $preferred = $script:LogFile
+        $fileName = if ($preferred) { Split-Path -Leaf $preferred } else { "PersonalDataWipe_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss') }
+        $script:LogFile = Resolve-WipeWritableLogPath -PreferredPath $preferred -FileName $fileName `
+            -CandidateDirectories (Get-WipeLogPathCandidates)
+        if ($script:LogFile) {
+            $script:SummaryFile = [IO.Path]::ChangeExtension($script:LogFile, '.summary.json')
+        } else {
+            Write-Host "[WARN] 日志目录不可写，本次不生成日志/摘要文件" -ForegroundColor Yellow
+        }
     }
 
     # ---------- Ctrl+C 兜底关闭日志 ----------
@@ -2073,12 +2644,16 @@ function Start-PersonalDataWipe {
         try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
     } -SupportEvent -ErrorAction SilentlyContinue
 
-    # ---------- 启动日志 ----------
-    try {
-        Start-Transcript -Path $script:LogFile -Force -ErrorAction Stop | Out-Null
-        $script:TranscriptActive = $true
-    } catch {
-        Write-Log "日志启动失败（继续执行，但末尾不会输出日志路径）: $($_.Exception.Message)" -Level "Warning"
+    # ---------- 启动日志（-NoTranscript / -DryRun 时跳过） ----------
+    if (-not $script:Options.NoTranscript -and -not $script:DryRun -and $script:LogFile) {
+        try {
+            Start-Transcript -Path $script:LogFile -Force -ErrorAction Stop | Out-Null
+            $script:TranscriptActive = $true
+        } catch {
+            Write-Log "日志启动失败（继续执行；仍会写入脱敏摘要）: $($_.Exception.Message)" -Level "Warning"
+        }
+    } elseif ($script:Options.NoTranscript) {
+        Write-Log "[-NoTranscript] 已跳过 transcript，将只写脱敏结构化摘要" -Level "Info"
     }
 
     $exitCode = 0
@@ -2088,8 +2663,13 @@ function Start-PersonalDataWipe {
         Write-Host "  PersonalDataWipe" -ForegroundColor Cyan
         Write-Host ("  作者: Lendo527  |  版本: v{0}  |  日期: {1}" -f $script:Version, $script:BuildDate) -ForegroundColor Gray
         Write-Host "  本工具执行「逻辑删除」，不是防取证级擦除" -ForegroundColor Gray
-        if ($script:TestMode) {
+        if ($script:DryRun) {
+            Write-Host "  [DRY-RUN] 仅枚举与计划导出：不删除/不改注册表/不停服务/不杀进程/不启动 WSL/不写 transcript" -ForegroundColor Magenta
+        } elseif ($script:TestMode) {
             Write-Host "  [TEST MODE] 仅只读枚举与计划输出，不删除/不改注册表/不停服务/不杀进程" -ForegroundColor Magenta
+        }
+        if ($script:Options.NoTranscript -and -not $script:DryRun) {
+            Write-Host "  [-NoTranscript] 不写 transcript，仅保留脱敏摘要" -ForegroundColor Magenta
         }
         Write-Host "========================================" -ForegroundColor Cyan
         Write-Host ""
@@ -2105,6 +2685,9 @@ function Start-PersonalDataWipe {
         Write-Host ("   空闲空间擦除(cipher): {0} | 卷影副本删除: {1}" -f `
             (Get-ScopeText $script:Options.SecureErase "启用(-SecureErase)" "关闭"),
             (Get-ScopeText $script:Options.IncludeVss "启用(-IncludeVss)" "关闭")) -ForegroundColor White
+        Write-Host ("   计划模式: {0} | 日志: {1}" -f `
+            (Get-ScopeText $script:DryRun "启用(-DryRun)" "关闭"),
+            (Get-ScopeText (-not $script:Options.NoTranscript) "transcript + 脱敏摘要" "仅脱敏摘要(-NoTranscript)")) -ForegroundColor White
         Write-Host ""
         if (-not $script:TestMode) {
             Write-Host "⚠️ 逻辑删除声明：删除的数据在 SSD、云同步端、卷影副本、备份中可能仍可恢复" -ForegroundColor Red
@@ -2113,7 +2696,6 @@ function Start-PersonalDataWipe {
         }
 
         # ---------- 模块清单 ----------
-        $modules = Get-WipeModuleList
         Write-Host "========== 清理步骤（共 $($modules.Count) 项，按从简单到困难顺序）==========" -ForegroundColor Cyan
         for ($i = 0; $i -lt $modules.Count; $i++) {
             $num = "{0,2}" -f ($i + 1)
@@ -2125,7 +2707,9 @@ function Start-PersonalDataWipe {
         Write-Host ""
 
         # ---------- 确认 ----------
-        if ($script:TestMode) {
+        if ($script:DryRun) {
+            Write-Host "[DRY-RUN] 跳过确认，开始只读枚举与计划生成..." -ForegroundColor Magenta
+        } elseif ($script:TestMode) {
             Write-Host "[TEST MODE] 跳过确认，直接开始只读扫描..." -ForegroundColor Magenta
         } elseif ($script:Options.AutoConfirm) {
             Write-Host "[-Yes] 已跳过确认，开始执行..." -ForegroundColor Yellow
@@ -2146,6 +2730,7 @@ function Start-PersonalDataWipe {
         $totalSteps = $modules.Count
         foreach ($mod in $modules) {
             $currentStep++
+            $script:CurrentModule = $mod.Id
             Write-ModuleHeader -Current $currentStep -Total $totalSteps -Id $mod.Id -Name $mod.Name
             $modStart = Get-Date
             $beforeDeleted = $script:Stats.Deleted
@@ -2191,12 +2776,39 @@ function Start-PersonalDataWipe {
             Invoke-VolumeShadowCleanup | Out-Null
         }
 
+        # ---------- DryRun：目标清单 + 报告导出 ----------
+        if ($script:DryRun) {
+            $planSummary = Get-DryRunSummary -Targets $script:DryRunTargets
+            Write-Host ""
+            Write-Host ("📋 DryRun 目标清单（共 {0} 项）" -f $planSummary.Total) -ForegroundColor Cyan
+            if ($planSummary.Total -gt 0) {
+                $script:DryRunTargets | Format-Table 模块, 目标, 动作, 状态, 详情 -AutoSize | Out-Host
+            } else {
+                Write-Host "   当前作用域未枚举到任何目标" -ForegroundColor White
+            }
+            Write-Host ("📊 DryRun 汇总：would-delete {0} | skipped {1} | requires-admin {2} | scope-excluded {3}" -f `
+                $planSummary.WouldDelete, $planSummary.Skipped, $planSummary.RequiresAdmin, $planSummary.ScopeExcluded) -ForegroundColor Cyan
+            if ($script:ReportPath) {
+                try {
+                    $reportFile = Export-WipeDryRunReport -Path $script:ReportPath -Targets $script:DryRunTargets -Modules $modules
+                    Write-Host "📄 计划报告已导出: $reportFile" -ForegroundColor Green
+                    Write-Host "   注意：报告含个人数据位置，请勿外发" -ForegroundColor Yellow
+                } catch {
+                    Write-Log "[ERROR] 计划报告导出失败: $($_.Exception.Message)" -Level "Error"
+                    $script:Stats.Failed++
+                }
+            }
+            Write-Host ""
+        }
+
         # ---------- 汇总 ----------
         $elapsed = (Get-Date) - $startTime
         Write-Host ""
         Write-Host "========================================" -ForegroundColor Green
         if ($script:Stats.Failed -gt 0) {
             Write-Host "  清理结束（存在失败项，请查看错误详情）" -ForegroundColor Yellow
+        } elseif ($script:DryRun) {
+            Write-Host "  DryRun 计划生成完成（未做任何修改）" -ForegroundColor Green
         } elseif ($script:TestMode) {
             Write-Host "  测试模式扫描完成（未做任何修改）" -ForegroundColor Green
         } else {
@@ -2207,7 +2819,10 @@ function Start-PersonalDataWipe {
         Write-Host "⏱️ 总耗时: $([math]::Round($elapsed.TotalSeconds, 1)) 秒" -ForegroundColor Cyan
         Write-Host ""
         Write-Host "📊 执行统计：" -ForegroundColor Cyan
-        if ($script:TestMode) {
+        if ($script:DryRun) {
+            Write-Host ("   would-delete: {0}  失败: {1}  跳过/排除: {2}  （DryRun 未实际删除）" -f `
+                $planSummary.WouldDelete, $script:Stats.Failed, ($planSummary.Skipped + $planSummary.ScopeExcluded)) -ForegroundColor White
+        } elseif ($script:TestMode) {
             Write-Host "   计划删除: $($script:Stats.Planned)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)  （测试模式，实际删除 0）" -ForegroundColor White
         } else {
             Write-Host "   已删除: $($script:Stats.Deleted)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)  终止进程: $($script:Stats.ProcessesKilled)" -ForegroundColor White
@@ -2239,7 +2854,10 @@ function Start-PersonalDataWipe {
         }
 
         Write-Host "📌 后续步骤：" -ForegroundColor Cyan
-        if ($script:TestMode) {
+        if ($script:DryRun) {
+            Write-Host "  1. 核对上面的 DryRun 目标清单与报告" -ForegroundColor White
+            Write-Host "  2. 确认无误后去掉 -DryRun（可保留 -Modules/-Exclude）再执行真实清理" -ForegroundColor White
+        } elseif ($script:TestMode) {
             Write-Host "  1. 核对上面的 [TEST][FOUND] 清单是否符合预期" -ForegroundColor White
             Write-Host "  2. 确认无误后去掉测试模式再执行真实清理" -ForegroundColor White
         } else {
@@ -2250,17 +2868,37 @@ function Start-PersonalDataWipe {
         }
         Write-Host ""
         Write-Host "📌 操作日志：" -ForegroundColor Cyan
-        if ($script:TranscriptActive) {
+        if ($script:DryRun) {
+            if ($script:ReportPath) {
+                Write-Host "   DryRun 不写 transcript；计划报告: $script:ReportPath" -ForegroundColor Gray
+            } else {
+                Write-Host "   DryRun 不写 transcript / 日志；如需留存请使用 -ReportPath" -ForegroundColor Gray
+            }
+        } elseif ($script:TranscriptActive) {
             Write-Host "   $script:LogFile" -ForegroundColor Gray
-            Write-Host "   注意：日志含完整路径清单，核查后请自行删除" -ForegroundColor Yellow
+            Write-Host "   日志已脱敏（用户名/SID/用户目录），结构化摘要: $script:SummaryFile" -ForegroundColor Gray
+            Write-Host "   注意：transcript 仍可能含目标路径，核查后请自行删除" -ForegroundColor Yellow
+        } elseif ($script:SummaryFile) {
+            Write-Host "   Transcript 未启用（-NoTranscript 或启动失败），仅保留脱敏摘要: $script:SummaryFile" -ForegroundColor Gray
         } else {
-            Write-Host "   ⚠️ 日志未生成（Start-Transcript 启动失败），上述输出即为全部记录" -ForegroundColor Yellow
+            Write-Host "   ⚠️ 日志/摘要未生成（日志目录不可写），上述输出即为全部记录" -ForegroundColor Yellow
         }
         Write-Host ""
 
         $exitCode = Get-WipeExitCode -Failed $script:Stats.Failed
     } finally {
-        try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
+        if ($script:TranscriptActive) {
+            try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
+            Update-WipeTranscriptRedaction -Path $script:LogFile
+            $script:TranscriptActive = $false
+        }
+        if (-not $script:DryRun -and $script:SummaryFile) {
+            try {
+                Write-WipeSummaryFile -Path $script:SummaryFile | Out-Null
+            } catch {
+                Write-Host "[WARN] 结构化摘要写入失败: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
     }
 
     if (-not $script:Options.NonInteractive) {
