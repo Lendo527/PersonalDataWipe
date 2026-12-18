@@ -495,6 +495,7 @@ CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.
 
 - `SHA256SUMS.txt` 覆盖 `PersonalDataWipe.ps1`、`README.md`、`VERSION`
 - tag `v*` 触发 Release，自动上传 `SHA256SUMS.txt` 与脚本/文档
+- 校验和在 Linux 发布作业中对同一份 checkout 计算，与 Release 资产逐字节一致
 - 校验方法（Windows PowerShell）：
 
 ```powershell
