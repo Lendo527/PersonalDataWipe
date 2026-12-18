@@ -32,6 +32,18 @@ BeforeAll {
 
     . $script:ScriptPath
 
+    # 非 Windows / 未安装 Appx 模块的环境没有这些 cmdlet；在脚本作用域内提供占位函数，
+    # 这样 Pester 的 Mock 才能像对待脚本内函数一样拦截（Windows CI 上真实 cmdlet 存在，不会覆盖）
+    if (-not (Get-Command -Name 'Get-AppxPackage' -ErrorAction SilentlyContinue)) {
+        function Get-AppxPackage { param([string]$Name, [switch]$AllUsers) }
+    }
+    if (-not (Get-Command -Name 'Remove-AppxPackage' -ErrorAction SilentlyContinue)) {
+        function Remove-AppxPackage { param([string]$Package, [switch]$AllUsers) }
+    }
+    if (-not (Get-Command -Name 'Add-AppxPackage' -ErrorAction SilentlyContinue)) {
+        function Add-AppxPackage { param([switch]$DisableDevelopmentMode, [string]$Register) }
+    }
+
     $script:UserRoots = @(
         'C:\Users\tester'
         'C:\Users\tester\AppData\Roaming'
@@ -434,20 +446,40 @@ Describe '静态红线' {
         $script:SourceText | Should -Not -Match 'Invoke-WebRequest|Invoke-RestMethod|Net\.WebClient|HttpClient'
     }
 
-    It 'Remove-Item 只出现在两个删除辅助函数内' {
+    It 'Remove-Item 只出现在注册表删除辅助函数内，文件树不使用 Remove-Item -Recurse' {
         $commands = $script:Ast.FindAll({
                 param($node)
                 $node -is [System.Management.Automation.Language.CommandAst] -and
                 $node.GetCommandName() -eq 'Remove-Item'
             }, $true)
-        $commands.Count | Should -Be 2
+        $commands.Count | Should -Be 1
         foreach ($cmd in $commands) {
             $parent = $cmd.Parent
             while ($parent -and -not ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst])) {
                 $parent = $parent.Parent
             }
-            $parent.Name | Should -BeIn @('Remove-PathSafe', 'Remove-RegistryKey')
+            $parent.Name | Should -Be 'Remove-RegistryKey'
+            $cmd.Extent.Text | Should -Match '-Recurse'
         }
+    }
+
+    It '文件树删除走 Remove-TreeSafe，逐层检测 reparse point' {
+        $script:SourceText | Should -Match 'function Remove-TreeSafe'
+        $treeFn = $script:Ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-TreeSafe'
+            }, $true)
+        $treeFn | Should -Not -BeNullOrEmpty
+        $treeFn.Extent.Text | Should -Match 'Remove-LinkOnly'
+        $treeFn.Extent.Text | Should -Match 'ReparsePoint'
+        $treeFn.Extent.Text | Should -Not -Match 'Remove-Item'
+        # Remove-PathSafe 必须调用 Remove-TreeSafe，且自身不再直接 Remove-Item -Recurse
+        $pathSafeFn = $script:Ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-PathSafe'
+            }, $true)
+        $pathSafeFn.Extent.Text | Should -Match 'Remove-TreeSafe'
+        $pathSafeFn.Extent.Text | Should -Not -Match 'Remove-Item'
     }
 
     It 'Stop-Process 只出现在 Stop-ProcessAndWait 内' {
@@ -480,9 +512,12 @@ Describe '版本一致性' {
         $versionText = Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8
         $readmeText = Get-Content -LiteralPath $readmeFile -Raw -Encoding UTF8
 
-        $versionText | Should -Match '版本号:\s*2\.1\.0'
-        $readmeText | Should -Match '版本\*\*:\s*v?2\.1\.0'
-        $script:SourceText | Should -Match '\$script:Version\s*=\s*"2\.1\.0"'
+        # 以脚本常量作为唯一真相源，避免版本号在 4 处手工同步
+        $script:Version | Should -Match '^\d+\.\d+\.\d+$'
+        $script:Version | Should -Be '2.1.1'
+        $versionText | Should -Match ([regex]::Escape("版本号: $($script:Version)"))
+        $readmeText | Should -Match ([regex]::Escape("版本**: v$($script:Version)"))
+        $script:SourceText | Should -Match ([regex]::Escape("`$script:Version = `"$($script:Version)`""))
         # banner 使用变量而非硬编码，避免第四处漂移
         $script:SourceText | Should -Not -Match '版本: v6\.'
     }
@@ -820,5 +855,458 @@ Describe 'DryRun / 模块参数静态契约' {
         foreach ($status in @('would-delete', 'skipped', 'requires-admin', 'scope-excluded')) {
             $script:SourceText | Should -Match ([regex]::Escape("'$status'"))
         }
+    }
+}
+
+Describe '安全递归删除（逐层 reparse point）' {
+    BeforeEach { Reset-WipeStats }
+
+    It 'Remove-TreeSafe 递归删除普通目录树' {
+        $root = Join-Path $TestDrive ('tree-plain-{0}' -f [guid]::NewGuid().ToString('N'))
+        $deep = Join-Path $root 'a\b\c'
+        New-Item -ItemType Directory -Path $deep -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $root 'top.txt') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $deep 'deep.txt') -Value 'x'
+
+        $result = Remove-TreeSafe -Path $root
+        $result.FilesDeleted | Should -Be 2
+        $result.LinksRemoved | Should -Be 0
+        Test-Path -LiteralPath $root | Should -BeFalse
+    }
+
+    It 'Remove-TreeSafe 遇到嵌套链接只删链接，不触碰链接目标' {
+        $root = Join-Path $TestDrive ('tree-link-{0}' -f [guid]::NewGuid().ToString('N'))
+        $outside = Join-Path $TestDrive ('tree-outside-{0}' -f [guid]::NewGuid().ToString('N'))
+        $nested = Join-Path $root 'a\b'
+        New-Item -ItemType Directory -Path $nested -Force | Out-Null
+        New-Item -ItemType Directory -Path $outside -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $outside 'keep.txt') -Value 'keep'
+        Set-Content -LiteralPath (Join-Path $nested 'inner.txt') -Value 'x'
+        $link = Join-Path $nested 'link'
+
+        $created = $false
+        if ($env:OS -eq 'Windows_NT') {
+            try {
+                New-Item -ItemType Junction -Path $link -Target $outside -ErrorAction Stop | Out-Null
+                $created = Test-Path -LiteralPath $link
+            } catch { $created = $false }
+        } else {
+            try {
+                New-Item -ItemType SymbolicLink -Path $link -Target $outside -ErrorAction Stop | Out-Null
+                $created = Test-Path -LiteralPath $link
+            } catch { $created = $false }
+        }
+        if (-not $created) {
+            Set-ItResult -Skipped -Because '当前环境无法创建 junction / 符号链接（无权限或不支持）'
+            return
+        }
+
+        $result = Remove-TreeSafe -Path $root
+        $result.LinksRemoved | Should -Be 1
+        Test-Path -LiteralPath $root | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $outside 'keep.txt') | Should -BeTrue
+        (Get-Content -LiteralPath (Join-Path $outside 'keep.txt') -Raw).Trim() | Should -Be 'keep'
+    }
+
+    It 'Remove-PathSafe 在临时目录删除含 junction 的树（仅删链接）' {
+        if ($env:OS -ne 'Windows_NT') {
+            Set-ItResult -Skipped -Because 'junction 集成测试仅在 Windows 上执行'
+            return
+        }
+        $root = Join-Path $TestDrive ('wipe-junction-{0}' -f [guid]::NewGuid().ToString('N'))
+        $outside = Join-Path $TestDrive ('wipe-junction-target-{0}' -f [guid]::NewGuid().ToString('N'))
+        $nested = Join-Path $root 'level1\level2'
+        New-Item -ItemType Directory -Path $nested -Force | Out-Null
+        New-Item -ItemType Directory -Path $outside -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $outside 'keep.txt') -Value 'keep'
+        Set-Content -LiteralPath (Join-Path $root 'root.txt') -Value 'x'
+        $link = Join-Path $nested 'link'
+        try {
+            New-Item -ItemType Junction -Path $link -Target $outside -ErrorAction Stop | Out-Null
+        } catch {
+            Set-ItResult -Skipped -Because "无法创建 junction（可能无权限）: $($_.Exception.Message)"
+            return
+        }
+
+        $result = Remove-PathSafe -Path $root -AllowedRoots @($TestDrive) -MachineRoots @() -Stage 'junction-test'
+        $result | Should -BeTrue
+        Test-Path -LiteralPath $root | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $outside 'keep.txt') | Should -BeTrue
+        $script:Stats.LinksSkipped | Should -Be 1
+        $script:Stats.Failed | Should -Be 0
+    }
+}
+
+Describe 'SecureErase 盘符作用域' {
+    It '默认只擦系统盘' {
+        $drives = Get-WipeSecureEraseDrives -SystemDrive 'C:' -LogicalDisks @(
+            [pscustomobject]@{ DeviceID = 'D:'; DriveType = 3 }
+            [pscustomobject]@{ DeviceID = 'E:'; DriveType = 2 }
+        )
+        ($drives -join ',') | Should -Be 'C:\'
+    }
+
+    It '仅 -IncludeRemovable 不把其他固定盘纳入 cipher' {
+        $drives = Get-WipeSecureEraseDrives -SystemDrive 'C:' -IncludeRemovable -LogicalDisks @(
+            [pscustomobject]@{ DeviceID = 'D:'; DriveType = 3 }
+            [pscustomobject]@{ DeviceID = 'E:'; DriveType = 2 }
+        )
+        ($drives -join ',') | Should -Be 'C:\,E:'
+        ($drives -contains 'D:') | Should -BeFalse
+    }
+
+    It '仅 -IncludeOtherDrives 只扩到固定盘，不含可移动盘' {
+        $drives = Get-WipeSecureEraseDrives -SystemDrive 'C:' -IncludeOtherDrives -LogicalDisks @(
+            [pscustomobject]@{ DeviceID = 'D:'; DriveType = 3 }
+            [pscustomobject]@{ DeviceID = 'E:'; DriveType = 2 }
+        )
+        ($drives -join ',') | Should -Be 'C:\,D:'
+        ($drives -contains 'E:') | Should -BeFalse
+    }
+
+    It '两个开关同时开启才覆盖固定盘与可移动盘' {
+        $drives = Get-WipeSecureEraseDrives -SystemDrive 'C:' -IncludeOtherDrives -IncludeRemovable -LogicalDisks @(
+            [pscustomobject]@{ DeviceID = 'D:'; DriveType = 3 }
+            [pscustomobject]@{ DeviceID = 'E:'; DriveType = 2 }
+        )
+        ($drives -join ',') | Should -Be 'C:\,D:,E:'
+    }
+
+    It '源码中不再出现对所有固定盘的统一 filter' {
+        $script:SourceText | Should -Not -Match 'DriveType=2 or DriveType=3"\s*\}'
+        $script:SourceText | Should -Match 'Get-WipeSecureEraseDrives'
+    }
+}
+
+Describe 'Appx 清单保存与重注册' {
+    It '默认名单包含常见预配应用但排除 Edge Stable: <Name>' -TestCases @(
+        @{ Name = 'MSTeams'; Expected = $true }
+        @{ Name = 'Microsoft.Office.Hub'; Expected = $true }
+        @{ Name = 'Microsoft.WindowsStore'; Expected = $true }
+        @{ Name = 'Microsoft.MicrosoftEdge.Stable'; Expected = $false }
+        @{ Name = 'Microsoft.MicrosoftEdge'; Expected = $true }
+        @{ Name = 'Contoso.Sample'; Expected = $false }
+        @{ Name = ''; Expected = $false }
+    ) {
+        (Test-AppxPackageTargeted -Name $Name) | Should -Be $Expected
+    }
+
+    It '重置流程先保存清单、再移除、最后用清单注册' {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
+        $fn = $ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Reset-WipeAppxPackage'
+            }, $true)
+        $fn | Should -Not -BeNullOrEmpty
+        $text = $fn.Extent.Text
+        $copyIndex = $text.IndexOf('Copy-Item -LiteralPath')
+        $removeIndex = $text.IndexOf('Remove-AppxPackage -Package')
+        $registerIndex = $text.IndexOf('Add-AppxPackage -DisableDevelopmentMode')
+        $copyIndex | Should -BeGreaterThan 0
+        $removeIndex | Should -BeGreaterThan $copyIndex
+        $registerIndex | Should -BeGreaterThan $removeIndex
+        $text | Should -Match 'AppxManifest\.xml'
+        $script:SourceText | Should -Match 'Microsoft\.MicrosoftEdge\.Stable'
+    }
+
+    It '成功路径：移除后用清单重新注册' {
+        $install = Join-Path $TestDrive ('appx-install-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $stage = Join-Path $TestDrive ('appx-stage-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        $script:AppxRegisterPath = $null
+        Mock Remove-AppxPackage { }
+        Mock Add-AppxPackage { param($DisableDevelopmentMode, $Register) $script:AppxRegisterPath = $Register }
+        Mock Get-AppxPackage { [pscustomobject]@{ Name = 'MSTeams' } }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
+        $result.Status | Should -Be 'registered'
+        Should -Invoke Remove-AppxPackage -Times 1 -Exactly
+        Should -Invoke Add-AppxPackage -Times 1 -Exactly
+        $script:AppxRegisterPath | Should -Be (Join-Path $install 'AppxManifest.xml')
+    }
+
+    It '删除后安装目录消失时使用删除前保存的清单副本' {
+        $install = Join-Path $TestDrive ('appx-gone-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $stage = Join-Path $TestDrive ('appx-stage2-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        $script:AppxRegisterPath = $null
+        Mock Remove-AppxPackage { Remove-Item -LiteralPath $install -Recurse -Force }
+        Mock Add-AppxPackage { param($DisableDevelopmentMode, $Register) $script:AppxRegisterPath = $Register }
+        Mock Get-AppxPackage { [pscustomobject]@{ Name = 'MSTeams' } }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
+        $result.Status | Should -Be 'registered'
+        $script:AppxRegisterPath | Should -Not -BeNullOrEmpty
+        $script:AppxRegisterPath | Should -Match 'AppxManifest\.xml$'
+        $script:AppxRegisterPath | Should -Not -BeLike "$install*"
+        Test-Path -LiteralPath $script:AppxRegisterPath | Should -BeTrue
+    }
+
+    It '重注册失败必须返回 register-failed 并带错误信息' {
+        $install = Join-Path $TestDrive ('appx-fail-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $stage = Join-Path $TestDrive ('appx-stage3-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        Mock Remove-AppxPackage { }
+        Mock Add-AppxPackage { throw 'register boom' }
+        Mock Get-AppxPackage { }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
+        $result.Status | Should -Be 'register-failed'
+        $result.Message | Should -Match 'register boom'
+    }
+
+    It '移除失败不尝试重注册' {
+        $install = Join-Path $TestDrive ('appx-removal-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        Mock Remove-AppxPackage { throw 'remove boom' }
+        Mock Add-AppxPackage { }
+        Mock Get-AppxPackage { }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $TestDrive
+        $result.Status | Should -Be 'removal-failed'
+        $result.Message | Should -Match 'remove boom'
+        Should -Invoke Add-AppxPackage -Times 0 -Exactly
+    }
+
+    It '清单不可读时跳过，不删除包' {
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = (Join-Path $TestDrive 'not-exist') }
+        Mock Remove-AppxPackage { }
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $TestDrive
+        $result.Status | Should -Be 'skipped'
+        Should -Invoke Remove-AppxPackage -Times 0 -Exactly
+    }
+}
+
+Describe '退出码契约（异常 / 非交互 / 部分失败）' {
+    It '确认判定: DryRun/TestMode/Yes 直接放行' {
+        (Resolve-WipeConfirmation -DryRun $true) | Should -Be 'proceed'
+        (Resolve-WipeConfirmation -TestMode $true) | Should -Be 'proceed'
+        (Resolve-WipeConfirmation -AutoConfirm $true) | Should -Be 'proceed'
+    }
+
+    It '确认判定: 非交互且未 -Yes 返回 non-interactive-no-confirm' {
+        (Resolve-WipeConfirmation -NonInteractive $true) | Should -Be 'non-interactive-no-confirm'
+    }
+
+    It '确认判定: Read-Host 抛错（EOF）不抛裸异常，按取消处理' {
+        (Resolve-WipeConfirmation -ReadHostAction { throw 'end of file' }) | Should -Be 'eof'
+        (Resolve-WipeConfirmation -ReadHostAction { $null }) | Should -Be 'eof'
+        (Resolve-WipeConfirmation -ReadHostAction { '' }) | Should -Be 'eof'
+    }
+
+    It '确认判定: 输入 Y / N' {
+        (Resolve-WipeConfirmation -ReadHostAction { ' y ' }) | Should -Be 'proceed'
+        (Resolve-WipeConfirmation -ReadHostAction { 'n' }) | Should -Be 'cancelled'
+        (Resolve-WipeConfirmation -ReadHostAction { 'yes' }) | Should -Be 'cancelled'
+    }
+
+    It '正常路径返回 0' {
+        Reset-WipeStats
+        $savedMap = $script:ModuleMap
+        try {
+            $script:ModuleMap = @{ 'M01' = { } }
+            Mock Register-EngineEvent { }
+            Mock Register-ObjectEvent { }
+            $code = Start-PersonalDataWipe -DryRun -Modules M01 -NonInteractive
+            $code | Should -Be 0
+        } finally {
+            $script:ModuleMap = $savedMap
+        }
+    }
+
+    It '部分失败返回 2' {
+        Reset-WipeStats
+        $savedMap = $script:ModuleMap
+        try {
+            $script:ModuleMap = @{ 'M01' = { $script:Stats.Failed++ } }
+            Mock Register-EngineEvent { }
+            Mock Register-ObjectEvent { }
+            $code = Start-PersonalDataWipe -DryRun -Modules M01 -NonInteractive
+            $code | Should -Be 2
+        } finally {
+            $script:ModuleMap = $savedMap
+        }
+    }
+
+    It '未处理的终止错误收敛为 2，而不是裸异常退出 1' {
+        Reset-WipeStats
+        Mock Initialize-WipeState { throw 'boom-terminate' }
+        $code = Start-PersonalDataWipe -DryRun -Modules M01 -NonInteractive
+        $code | Should -Be 2
+    }
+
+    It '非交互且无 -Yes 返回 4（真实模式）' {
+        Reset-WipeStats
+        $savedMap = $script:ModuleMap
+        try {
+            $script:ModuleMap = @{ 'M01' = { } }
+            Mock Test-IsAdministrator { $true }
+            Mock Register-EngineEvent { }
+            Mock Register-ObjectEvent { }
+            $logPath = Join-Path $TestDrive ('noninteractive-{0}.log' -f [guid]::NewGuid().ToString('N'))
+            $code = Start-PersonalDataWipe -Modules M01 -NonInteractive -NoTranscript -LogPath $logPath
+            $code | Should -Be 4
+        } finally {
+            $script:ModuleMap = $savedMap
+        }
+    }
+}
+
+Describe '模块顺序与空 -Modules' {
+    It '执行顺序按模块表固定，不按传参顺序' {
+        $all = Get-WipeModuleList
+        $selection = Resolve-WipeModuleSelection -AllModules $all -Include @('M20', 'M01') -IncludeSpecified
+        ($selection.Selected.Id -join ',') | Should -Be 'M01,M20'
+    }
+
+    It '重复与逗号混用时仍按规范顺序去重' {
+        $all = Get-WipeModuleList
+        $selection = Resolve-WipeModuleSelection -AllModules $all -Include @('M19,M01', 'M19') -IncludeSpecified
+        ($selection.Selected.Id -join ',') | Should -Be 'M01,M19'
+    }
+
+    It '显式空值必须报错而不是全量: <Value>' -TestCases @(
+        @{ Value = @('') }
+        @{ Value = @() }
+        @{ Value = @(',') }
+        @{ Value = @('  ') }
+    ) {
+        $all = Get-WipeModuleList
+        $selection = Resolve-WipeModuleSelection -AllModules $all -Include $Value -IncludeSpecified
+        $selection.EmptySelection | Should -BeTrue
+        $selection.Selected.Count | Should -Be 0
+    }
+
+    It '未指定 -Modules 时仍默认全部 21 个' {
+        $all = Get-WipeModuleList
+        $selection = Resolve-WipeModuleSelection -AllModules $all
+        $selection.EmptySelection | Should -BeFalse
+        $selection.Selected.Count | Should -Be 21
+    }
+
+    It '入口对空 -Modules 打印可用列表并返回 4' {
+        $script:SourceText | Should -Match '为避免静默执行全量清理，已中止'
+        $script:SourceText | Should -Match 'IncludeSpecified'
+    }
+}
+
+Describe 'ISE 入口守卫' {
+    It 'ISE 且无参数时拒绝执行' {
+        $reason = Test-WipeEntryAllowed -HostName 'Windows PowerShell ISE Host' -BoundParameterCount 0
+        $reason | Should -Not -BeNullOrEmpty
+        $reason | Should -Match 'ISE'
+    }
+
+    It 'ISE 但显式传参时放行' {
+        (Test-WipeEntryAllowed -HostName 'Windows PowerShell ISE Host' -BoundParameterCount 1) | Should -BeNullOrEmpty
+    }
+
+    It '控制台宿主无参数时放行' {
+        (Test-WipeEntryAllowed -HostName 'ConsoleHost' -BoundParameterCount 0) | Should -BeNullOrEmpty
+    }
+
+    It '入口守卫调用判定函数并以 4 退出' {
+        $script:SourceText | Should -Match 'Test-WipeEntryAllowed'
+        $script:SourceText | Should -Match 'Get-WipeExitCode -PrerequisiteFailed'
+    }
+}
+
+Describe '日志路径归一化与 %PUBLIC% 回退' {
+    It '空 -LogPath 视为未指定' {
+        $result = Resolve-WipeLogPathInput -Path ''
+        $result.Ok | Should -BeTrue
+        $result.Path | Should -BeNullOrEmpty
+    }
+
+    It '相对路径归一化为绝对路径' {
+        $result = Resolve-WipeLogPathInput -Path '.\x.log' -PathResolver { param($p) 'C:\Users\tester\x.log' }
+        $result.Ok | Should -BeTrue
+        $result.Path | Should -Be 'C:\Users\tester\x.log'
+    }
+
+    It '目录 / 非绝对路径一律拒绝' {
+        (Resolve-WipeLogPathInput -Path '.\logs\' -PathResolver { param($p) 'C:\Users\tester\logs\' }).Ok | Should -BeFalse
+        $relative = Resolve-WipeLogPathInput -Path 'x.log' -PathResolver { param($p) 'x.log' }
+        $relative.Ok | Should -BeFalse
+        $relative.Message | Should -Match '绝对路径'
+    }
+
+    It '判断路径是否在清理范围内' {
+        (Test-WipePathInCleanupScope -Path 'C:\Users\tester\AppData\Local\Temp\x' -ScopeRoots @('C:\Users\tester')) | Should -BeTrue
+        (Test-WipePathInCleanupScope -Path 'C:\Users\tester' -ScopeRoots @('C:\Users\tester')) | Should -BeTrue
+        (Test-WipePathInCleanupScope -Path 'C:\ProgramData\x' -ScopeRoots @('C:\Users\tester')) | Should -BeFalse
+    }
+
+    It '未落在清理范围内的 %PUBLIC% 候选保留，落在范围内的剔除' {
+        $candidates = @(
+            'C:\ProgramData\PersonalDataWipe\Logs'
+            'C:\Users\Public\PersonalDataWipe\Logs'
+            'C:\Temp\PersonalDataWipe\Logs'
+        )
+        $kept = @(Get-WipeLogPathCandidatesSafe -Candidates $candidates -Public 'C:\Users\Public' -ScopeRoots @('C:\Users\tester'))
+        $kept.Count | Should -Be 3
+
+        $publicCandidates = @(
+            'C:\ProgramData\PersonalDataWipe\Logs'
+            'C:\Users\tester\Public\PersonalDataWipe\Logs'
+        )
+        $filtered = @(Get-WipeLogPathCandidatesSafe -Candidates $publicCandidates -Public 'C:\Users\tester\Public' -ScopeRoots @('C:\Users\tester'))
+        ($filtered -join '|') | Should -Be 'C:\ProgramData\PersonalDataWipe\Logs'
+    }
+
+    It '日志目录不可写时回退到下一个可写候选' {
+        $blocked = Join-Path $TestDrive ('blocked-{0}' -f [guid]::NewGuid().ToString('N'))
+        Set-Content -LiteralPath $blocked -Value 'not-a-directory'
+        $writable = Join-Path $TestDrive ('logs-{0}' -f [guid]::NewGuid().ToString('N'))
+        $resolved = Resolve-WipeWritableLogPath -FileName 'a.log' -CandidateDirectories @($blocked, $writable)
+        $resolved | Should -Be (Join-Path $writable 'a.log')
+    }
+
+    It '源码中对 -LogPath 使用归一化结果' {
+        $script:SourceText | Should -Match 'Resolve-WipeLogPathInput'
+        $script:SourceText | Should -Match 'Get-WipeLogPathCandidatesSafe'
+    }
+}
+
+Describe '失败统计口径' {
+    BeforeEach { Reset-WipeStats }
+
+    It 'Add-ErrorItem 默认递增 Failed' {
+        Add-ErrorItem -Stage 'unit' -Message 'boom'
+        $script:Stats.Failed | Should -Be 1
+        $script:ErrorRecords.Count | Should -Be 1
+    }
+
+    It '-NoCount 只记录不递增' {
+        Add-ErrorItem -Stage 'unit' -Message 'notice' -NoCount
+        $script:Stats.Failed | Should -Be 0
+        $script:ErrorRecords.Count | Should -Be 1
+    }
+
+    It '源码中不存在 Add-ErrorItem 紧接手工 Failed++ 的重复计数' {
+        $script:SourceText | Should -Not -Match '(?m)Add-ErrorItem[^\r\n]*\r?\n\s*\$script:Stats\.Failed\+\+'
+    }
+
+    It 'M02 整段失败时不打印“回收站已清空”，并计入 Failed' {
+        $script:M02Messages = @()
+        Mock Clear-WipeRecycleBin { throw 'simulated recycle failure' }
+        Mock Write-Log { param($Message, $Level) $script:M02Messages += $Message }
+
+        Invoke-M02RecycleBin
+        $script:Stats.Failed | Should -Be 1
+        $script:ErrorRecords.Count | Should -Be 1
+        ($script:M02Messages -join "`n") | Should -Not -Match '回收站已清空'
+        ($script:M02Messages -join "`n") | Should -Match '回收站清理未完成'
     }
 }

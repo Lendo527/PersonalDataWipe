@@ -5,7 +5,7 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与完整日志，并内置**测试模式**供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.1.0
+- **版本**: v2.1.1
 - **发布日期**: 2026-12-18
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
@@ -26,6 +26,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.1.1 修复摘要](#211-修复摘要)
 - [从 1.x / 6.0 / 2.0 升级到 2.1.0](#从-1x--60--20-升级到-210)
 - [测试与 CI](#测试与-ci)
 - [常见问题](#常见问题)
@@ -65,9 +66,9 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | 当前用户 Appx | ✅ 处理 | — | `Get-AppxPackage`（当前用户） |
 | 其他用户数据 | ❌ 跳过 | `-AllUsers` | `HKEY_USERS\S-1-5-21-*` 其他 SID、`HKU\.DEFAULT`、所有用户的回收站目录 |
 | 非系统盘 | ❌ 跳过 | `-IncludeOtherDrives` | 如 `D:\Steam`、其他盘 `$Recycle.Bin` |
-| 可移动盘 | ❌ 跳过 | `-IncludeRemovable` | U 盘 / 移动硬盘的 `$Recycle.Bin` |
+| 可移动盘 | ❌ 跳过 | `-IncludeRemovable` | U 盘 / 移动硬盘的 `$Recycle.Bin`；`cipher /w` 的可移动盘 |
 | 机器级目录 | ❌ 跳过 | `-SystemWide` | `%ProgramData%\...`、`Program Files\OpenVPN\config` |
-| 空闲空间擦除 | ❌ 关闭 | `-SecureErase` | `cipher /w`（best-effort） |
+| 空闲空间擦除 | ❌ 关闭 | `-SecureErase` | `cipher /w`（默认仅系统盘；其他固定盘需 `-IncludeOtherDrives`，可移动盘需 `-IncludeRemovable`） |
 | 删除卷影副本 | ❌ 关闭 | `-IncludeVss` | `vssadmin delete shadows`（需二次确认） |
 
 > 被跳过的目标会以 `[SCOPE]` 前缀记录在日志里，而不是静默消失。
@@ -95,10 +96,10 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | 参数 | 作用 |
 |---|---|
 | `-AllUsers` | 处理其他用户的数据（其他 HKU SID、`HKU\.DEFAULT`、所有用户的回收站目录）；Appx 仍只处理当前用户 |
-| `-IncludeOtherDrives` | 允许处理非系统盘上的目标 |
-| `-IncludeRemovable` | 允许处理可移动盘的回收站 |
+| `-IncludeOtherDrives` | 允许处理非系统盘上的目标（文件、回收站、`cipher /w` 的固定盘） |
+| `-IncludeRemovable` | 允许处理可移动盘的回收站与 `cipher /w` 的可移动盘；**不会**扩大其他固定盘 |
 | `-SystemWide` | 允许处理 `%ProgramData%` / `Program Files` 等机器级目录 |
-| `-SecureErase` | 清理后对已启用磁盘执行 `cipher /w` 空闲空间擦除 |
+| `-SecureErase` | 清理后对已启用磁盘执行 `cipher /w` 空闲空间擦除（默认仅系统盘） |
 | `-IncludeVss` | 删除卷影副本；执行前需输入 `DELETE-VSS` 二次确认；测试模式跳过 |
 | `-NonInteractive` | 不进行任何交互（不 `Read-Host`、不 `pause`）；必须同时指定 `-Yes` |
 | `-Yes` | 跳过开始前的 Y/N 确认 |
@@ -191,7 +192,8 @@ DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现
 - `-Exclude` 优先于 `-Modules`
 - 非法名称会在确认前中止，打印错误与全部可用模块列表，退出码 `4`
 - 过滤后没有可执行模块同样退出码 `4`
-- 选择的模块仍按“从简单到困难”的固定顺序执行
+- 选择的模块**始终按模块表“从简单到困难”的固定顺序执行**，与传参顺序无关（`-Modules M20,M01` 实际执行 `M01 → M20`）
+- `-Modules ""`、`-Modules @()`、`-Modules ","` 会直接报错并打印可用列表（退出码 `4`），**不会**静默变成全量清理；包装脚本用变量传参时要特别注意
 
 > 排除模块会造成状态不一致。例如排除 M10（网盘客户端）却执行 M20（DPAPI），网盘保存的加密 token 可能变成无法解密的残留。脚本不会强制阻止，但建议先 `-DryRun` 核对。
 
@@ -222,7 +224,7 @@ DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现
 | 17 | M17 | 网络隧道工具 | OpenVPN、WireGuard、Clash 系、V2Ray/Nekoray、Nord/Express/Atlas、Tailscale、ZeroTier、sing-box |
 | 18 | M18 | 版本控制凭证 | Git（`.git-credentials`、`.gitconfig`、凭证管理器注册表/目录）、SVN auth、Mercurial |
 | 19 | M19 | 开发工具 token | VSCode/Cursor、JetBrains、Visual Studio、云 CLI（AWS/Azure/GCP/K8s）、包管理器（npm/pip/NuGet）、编辑器配置、容器/VM、Android、Maven、Cargo、Helm、Terraform、Vagrant、Conda/Jupyter、Go、Postman/Insomnia、Hugging Face/OpenAI |
-| 20 | M20 | 微软账户 + 凭据管理器 + DPAPI + 系统日志 | OneDrive、Office（含 `Licensing`，会丢失激活）、AAD Broker、**当前用户** Appx 重置、WAM 账户注册表、凭据管理器、PasswordVault、**当前用户 SID** 的 DPAPI 主密钥、Windows Hello、NGC、事件日志 |
+| 20 | M20 | 微软账户 + 凭据管理器 + DPAPI + 系统日志 | OneDrive、Office（含 `Licensing`，会丢失激活）、AAD Broker、**当前用户** Appx 重置（先存清单再重注册，排除 Edge Stable）、WAM 账户注册表、凭据管理器、PasswordVault、**当前用户 SID** 的 DPAPI 主密钥、Windows Hello、NGC、事件日志 |
 | 21 | M21 | WSL 发行版内个人数据 | 从注册表枚举发行版，删除 `~/.ssh`、`~/.aws`、`~/.git-credentials`、`~/.bash_history` 等 15 项目标，并清理 git 全局凭证配置 |
 
 ---
@@ -345,6 +347,12 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 - 是 **best-effort**：SSD 因 TRIM / 磨损均衡**不能保证**被删除的数据不可恢复
 - 耗时可能很长（与磁盘容量、可用空间有关）
 - 测试模式下只打印计划
+- **盘符作用域**（v2.1.1 修正）：
+  - 系统盘（`%SystemDrive%`）始终参与
+  - 其他固定盘只有显式 `-IncludeOtherDrives` 才参与
+  - 可移动盘只有显式 `-IncludeRemovable` 才参与
+  - 单独使用 `-IncludeRemovable` **不会**把本地固定盘一起擦除
+- 运行时 banner 与 `[SecureErase]` 段会列出实际参与擦除的盘符
 
 ### `-IncludeVss`（默认关闭）
 
@@ -368,12 +376,12 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 
 回退顺序：
 
-1. `-LogPath <path>` 指定的目录
+1. `-LogPath <path>` 指定的目录（相对路径会先归一化为绝对路径；目录路径会被拒绝，退出码 `4`）
 2. `%ProgramData%\PersonalDataWipe\Logs`
-3. `%PUBLIC%\PersonalDataWipe\Logs`
+3. `%PUBLIC%\PersonalDataWipe\Logs`（仅当它**不在本次清理范围内**时）
 4. `%TEMP%\PersonalDataWipe\Logs`
 
-如果日志路径正好位于某个删除目标内，脚本会输出 `[PROTECT]` 并跳过该目标，避免“自己删自己的日志”。
+每个候选目录都会实际写入一次探针文件验证可写性，失败自动回退到下一个。如果日志路径正好位于某个删除目标内，脚本会输出 `[PROTECT]` 并跳过该目标，避免“自己删自己的日志”。
 
 ### 脱敏策略
 
@@ -405,9 +413,27 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 | 退出码 | 含义 |
 |---|---|
 | 0 | 全部成功（或测试/DryRun 扫描完成） |
-| 2 | 存在失败项（见日志错误表） |
-| 3 | 用户取消，或 `-NonInteractive` 未配合 `-Yes` |
-| 4 | 前置检查失败（未提权、参数冲突等） |
+| 2 | 存在失败项（见日志错误表）；也包括主流程未处理的终止异常 |
+| 3 | 用户取消、输入非 `Y`，或 stdin EOF / 非交互宿主下无法确认 |
+| 4 | 前置检查失败（未提权、参数冲突、`-Modules` 为空、ISE 无参运行等） |
+
+契约保证：脚本不会以 `1`（未处理异常）退出。`Start-PersonalDataWipe` 外层有兜底 `catch`，`Read-Host` 在 EOF 下按取消处理。
+
+### ISE 限制
+
+在 Windows PowerShell ISE 中按 **F5** 或 **F8（运行选中内容）** 时，脚本不会经过 `param()` 绑定，等价于“无参数全量执行”。为避免误触，v2.1.1 起：
+
+- 检测到 ISE 且没有任何显式参数时，直接拒绝执行并退出 `4`
+- 需要预览/执行时，请在命令中显式带参数（如 `-DryRun`），或改用控制台 / `powershell -File`
+
+### 非交互调用
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonInteractive -Yes
+```
+
+- `-NonInteractive` 必须与 `-Yes` 同时使用，否则退出码 `4`
+- stdin 被关闭（EOF）时确认环节按取消处理，退出码 `3`，不会抛裸异常
 
 ---
 
@@ -445,8 +471,26 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 - PowerShell 7 下 WinRT `PasswordVault` 不可用，脚本会打印警告并跳过（其余功能正常）；Windows PowerShell 5.1 下该功能可用
 - PowerShell 7 的 `Get-AppxPackage` / 注册表 provider 行为与 5.1 略有差异，CI 已在两个版本上分别运行 Pester
 - `cmdkey /list` 与 `wevtutil el` 的输出解析依赖系统语言；解析不到时会告警而不是静默成功
-- 目录 junction / 符号链接只删除链接本身，不会递归到链接目标（目标数据会保留）
+- 目录 junction / 符号链接：从 v2.1.1 起改为自实现递归删除，**任意层级**遇到 reparse point 都只删除链接本身，不进入链接目标；文件树不再使用 `Remove-Item -Recurse`
+- Appx 重置会先保存 `AppxManifest.xml` 副本再删除，删除后用清单重新注册；若重注册失败会显式报错并计入失败项（退出码 2），需从 Microsoft Store / winget 重新安装该应用
+- 默认 Appx 清理名单已排除 `Microsoft.MicrosoftEdge.Stable`（该包通常不允许被移除）
 - `Start-Transcript` 只能做事后脱敏；强制结束进程/断电时头部可能保留原始用户名或机器名（见“日志位置与脱敏”的边界说明）
+
+---
+
+## 2.1.1 修复摘要
+
+v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没有扩大（可移动盘 `cipher` 作用域反而收窄）。
+
+1. **修复 `-Modules` 完全不执行**：`$modules` 与 `[string[]]$Modules` 参数同名，被强制转换为字符串数组，模块循环拿不到 `Id`，任何模块都不会运行。现已改用独立变量名。
+2. **嵌套 junction 安全**：新增 `Remove-TreeSafe` 逐层检测 reparse point，链接只删链接本身；文件树不再使用 `Remove-Item -Recurse`（PS 5.1 会跟随嵌套 junction 删目标）。
+3. **`-SecureErase` 盘符作用域**：系统盘 + 显式 `-IncludeOtherDrives`（固定盘）+ 显式 `-IncludeRemovable`（可移动盘），单独 `-IncludeRemovable` 不再波及所有固定盘。
+4. **Appx 重注册**：删除前保存清单副本，删除后用清单重新注册；失败显式报错并计入 `Failed`；默认排除 Edge Stable。
+5. **退出码契约**：主流程与外层守卫都有 `catch`，终止异常收敛到 `2`；stdin EOF 的确认按取消处理（`3`）。
+6. **`-Modules` 顺序与空值**：固定按模块表顺序执行；空字符串/空数组报错（`4`）并打印可用列表。
+7. **ISE 守卫**：ISE 中无参数执行（F5/F8）直接拒绝（`4`）。
+8. **`-LogPath` 归一化**：相对路径转绝对路径并校验；`%PUBLIC%` 回退目录要求不在清理范围内。
+9. **失败统计统一**：`Add-ErrorItem` 默认递增 `Failed`，移除 24 处重复计数；M02 失败时不再打印“回收站已清空”。
 
 ---
 
@@ -475,11 +519,13 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 - `-DryRun` 目标记录、四种状态、JSON/文本报告导出
 - 日志路径候选、`-NoTranscript`、脱敏函数与结构化摘要
 - 进程终止跳过（测试模式 / DryRun / 未开启进程终止）
-- 退出码与统计口径（Planned / Deleted / Failed / Skipped）
-- Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）
+- 退出码与统计口径（Planned / Deleted / Failed / Skipped），以及 `Start-PersonalDataWipe` 的 0 / 2 / 4 收敛与 EOF 取消（3）
+- Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）、清单保存顺序与重注册失败
+- 安全递归删除（含 Windows 临时目录 junction 集成测试；无权限自动 skip）
+- `cipher /w` 盘符作用域、`-Modules` 顺序与空值、ISE 守卫、`-LogPath` 归一化、失败统计
 - 入口守卫、`$MyInvocation.InvocationName` 在 `-File` 与 dot-source 下的行为
-- 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用）
-- 版本号一致性（脚本 / VERSION / README）
+- 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用、文件树不用 `Remove-Item -Recurse`）
+- 版本号一致性（脚本 `$script:Version` 为唯一真相源，VERSION / README 跟随）
 
 本地运行（Windows PowerShell 5.1 或 PowerShell 7）：
 
@@ -559,8 +605,10 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 ### 入口结构
 
 - 顶层 `param()` 声明全部参数（含 `-DryRun` / `-Modules` / `-Exclude` / `-NoTranscript` / `-ReportPath`）
-- 全部可执行业务位于 `Start-PersonalDataWipe`
-- 文件末尾 `if ($MyInvocation.InvocationName -ne '.') { exit (Start-PersonalDataWipe @PSBoundParameters) }`
+- `Start-PersonalDataWipe` 是外层包装：只负责把未处理的终止错误收敛到退出码 `2`
+- 全部可执行业务位于 `Invoke-WipeMain`（由 `Start-PersonalDataWipe` 以 `@PSBoundParameters` 调用）
+- 文件末尾守卫依次做 ISE 无参检测与入口判断：
+  `if ($MyInvocation.InvocationName -ne '.') { ... Test-WipeEntryAllowed ... exit (Start-PersonalDataWipe @PSBoundParameters) }`
 - dot-source（`. .\PersonalDataWipe.ps1`）只定义函数，不校验管理员、不读输入、不删除
 - CI 在 Windows PowerShell 5.1 与 PowerShell 7 下分别验证该守卫：`-File` 执行入口，dot-source 不执行
 
@@ -579,7 +627,14 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 | `Add-DryRunTarget` | DryRun 目标记录（模块/目标/动作/状态） |
 | `Export-WipeDryRunReport` | JSON/文本计划报告导出 |
 | `Write-WipeSummaryFile` | 脱敏结构化摘要 |
-| `Remove-PathSafe` | 断言 + junction 防护 + 3 次重试删除 |
+| `Remove-PathSafe` | 断言 + 逐层 junction 防护 + 3 次重试删除 |
+| `Remove-TreeSafe` | 安全递归删除（逐层 reparse point，链接只删链接本身） |
+| `Get-WipeSecureEraseDrives` | `cipher /w` 目标盘符（系统盘 + 显式开关） |
+| `Reset-WipeAppxPackage` | 保存清单 → 移除 → 用清单重注册 → 复检 |
+| `Get-WipeLogPathCandidatesSafe` | 日志候选目录过滤（`%PUBLIC%` 不在清理范围） |
+| `Resolve-WipeLogPathInput` | `-LogPath` 归一化与边界校验 |
+| `Resolve-WipeConfirmation` | 开始前确认判定（含 EOF / 非交互） |
+| `Test-WipeEntryAllowed` | 入口守卫（ISE 无参执行拒绝） |
 | `Remove-RegistryKey` | 注册表键删除（`-LiteralPath` 语义） |
 | `Remove-PathWildcard` | 通配符删除（父目录先过断言） |
 | `Stop-ProcessAndWait` | 进程终止并等待（测试模式 / 安全开关保护） |

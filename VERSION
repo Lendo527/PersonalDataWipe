@@ -6,10 +6,44 @@ $script:Version 常量；本文件记录版本历史与变更追溯。
 每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
 tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 2.1.0
+版本号: 2.1.1
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.1.1 - 正确性与安全契约（A 批）:
+     - 修复 -Modules 选择结果被 [string[]]$Modules 参数强制转换成字符串数组，
+       导致模块循环拿不到 Id、任何模块都不会执行的问题；改为独立变量名
+     - 嵌套 junction / 符号链接：新增 Remove-TreeSafe 自实现递归删除，
+       逐层读取属性，链接只删链接本身；文件树不再使用 Remove-Item -Recurse
+       （Windows PowerShell 5.1 会跟随嵌套 junction 删除链接目标）
+     - 断链 junction 不再被 Test-Path 误判为「不存在」而跳过
+     - -SecureErase 盘符作用域修正：系统盘始终包含；其他固定盘只由
+       -IncludeOtherDrives 扩展，可移动盘只由 -IncludeRemovable 扩展；
+       单独使用 -IncludeRemovable 不再把全部固定盘纳入 cipher /w
+       并在 banner 中列出 cipher 目标盘
+     - Appx（M20.4）：删除前保存 InstallLocation / AppxManifest.xml 副本，
+       删除后用清单重新注册；重注册失败显式报错并计入 Failed；
+       默认清理名单排除 Microsoft.MicrosoftEdge.Stable
+     - 退出码契约加固：Start-PersonalDataWipe 外层兜底 + 主流程 catch，
+       任何终止错误收敛到 2；Read-Host 在 stdin EOF 时不再抛裸异常，
+       按取消处理（3）；确认逻辑抽成 Resolve-WipeConfirmation 并有测试
+     - -Modules 执行顺序固定按模块表（从简单到困难），不按传参顺序；
+       -Modules "" / 空数组 / "," 报错并打印可用列表（退出码 4），
+       不再静默等于全量清理
+     - ISE 守卫：检测到 Windows PowerShell ISE 且无显式参数（F5/F8/
+       运行选中内容）时拒绝执行（退出码 4），避免无参触发全量真实清理
+     - -LogPath 归一化：相对路径转换为绝对路径并校验为文件路径；
+       保护判断使用归一化路径；%PUBLIC% 回退目录要求不落在清理范围内，
+       可写性仍由写探针逐个验证
+     - 失败统计统一：Add-ErrorItem 默认递增 Failed（-NoCount 可关闭），
+       移除 24 处重复的 Failed++；M02 整段失败时不再打印「回收站已清空」
+     - Pester 新增：安全递归删除、Windows 临时目录 junction 集成测试、
+       cipher 盘符作用域、Appx 清单保存/重注册、退出码 0/2/4 与 EOF 3、
+       -Modules 顺序与空值、ISE 守卫、-LogPath、失败统计
+     - 版本号同步：脚本 banner / README / VERSION（测试改为以脚本常量为准）
+
 ------------------------------------------------------------------------
 
 2.1.0 - 可核对 / 可选择 / 隐私日志 / 发布校验:
