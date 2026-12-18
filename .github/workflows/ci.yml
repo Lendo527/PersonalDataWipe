@@ -35,7 +35,7 @@ jobs:
         run: |
           Write-Host ($PSVersionTable | Out-String)
           if ([int]$PSVersionTable.PSVersion.Major -ne [int]'${{ matrix.expected_major }}') {
-            throw "期望 PowerShell ${{ matrix.expected_major }}，实际 $($PSVersionTable.PSVersion)"
+            throw "Expected PowerShell ${{ matrix.expected_major }}, actual $($PSVersionTable.PSVersion)"
           }
 
       - name: 语法解析（不执行脚本）
@@ -48,9 +48,9 @@ jobs:
             $errors | ForEach-Object {
               Write-Host ("{0}:{1} {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message)
             }
-            throw "PowerShell 语法解析失败，共 $($errors.Count) 个错误"
+            throw "PowerShell parse failed with $($errors.Count) error(s)"
           }
-          Write-Host "语法解析通过：0 错误"
+          Write-Host "PowerShell parse OK: 0 errors"
 
       - name: 测试文件语法解析
         run: |
@@ -64,8 +64,8 @@ jobs:
               $failed++
             }
           }
-          if ($failed -gt 0) { throw "$failed 个测试文件存在语法错误" }
-          Write-Host "测试文件语法解析通过"
+          if ($failed -gt 0) { throw "$failed test file(s) have parse errors" }
+          Write-Host "Test file parse OK"
 
       - name: 安装 Pester 5
         run: |
@@ -82,7 +82,7 @@ jobs:
             Where-Object { $_.Version.Major -eq 5 } |
             Sort-Object Version -Descending |
             Select-Object -First 1
-          if (-not $pester) { throw "未找到 Pester 5" }
+          if (-not $pester) { throw "Pester 5 was not found" }
           Import-Module $pester.Path -Force
           $config = New-PesterConfiguration
           $config.Run.Path = './tests'
