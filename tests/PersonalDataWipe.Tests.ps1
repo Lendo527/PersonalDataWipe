@@ -477,8 +477,8 @@ Describe '版本一致性' {
     It '脚本 / VERSION / README 版本号一致' {
         $versionFile = Join-Path $script:RepoRoot 'VERSION'
         $readmeFile = Join-Path $script:RepoRoot 'README.md'
-        $versionText = Get-Content -LiteralPath $versionFile -Raw
-        $readmeText = Get-Content -LiteralPath $readmeFile -Raw
+        $versionText = Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8
+        $readmeText = Get-Content -LiteralPath $readmeFile -Raw -Encoding UTF8
 
         $versionText | Should -Match '版本号:\s*2\.1\.0'
         $readmeText | Should -Match '版本\*\*:\s*v?2\.1\.0'

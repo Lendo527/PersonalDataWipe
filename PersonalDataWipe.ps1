@@ -423,7 +423,8 @@ function Get-WipeRunModeText {
 
 function Write-WipeUtf8File {
     param([string]$Path, [string]$Content)
-    $encoding = New-Object System.Text.UTF8Encoding($false)
+    # 带 BOM：Windows PowerShell 5.1 的 Get-Content 默认按 ANSI 读取无 BOM 文件
+    $encoding = New-Object System.Text.UTF8Encoding($true)
     [IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
