@@ -6,10 +6,35 @@ $script:Version 常量；本文件记录版本历史与变更追溯。
 每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
 tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 2.1.1
+版本号: 2.2.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.2.0 - 测试真实性 / DryRun 隐私 / 发布闸门 / 日志默认值（B 批）:
+     - transcript 默认关闭：默认只写脱敏结构化摘要（*.summary.json）；
+       新增 -Transcript 显式开启，正常结束后仍做二次脱敏；-NoTranscript 保留兼容
+     - DryRun 隐私：报告与控制台使用与日志一致的脱敏口径（用户名/SID/
+       用户目录/机器名）；新增 -FullReport 保留原始路径并在报告首行提示含个人数据
+     - DryRun 体积护栏：新增 -MaxReportTargets（默认 5000），超出时报告标记
+       Truncated/Omitted，控制台改为按模块聚合 + 最多 3 条脱敏样例
+     - Add-DryRunTarget 校验四种合法状态，未知状态直接报错，避免汇总静默丢行
+     - 事件日志清理（M20.8）抽为收尾步骤：在所有模块、SecureErase、VSS 之后执行，
+       避免清理后又被后续步骤写入；失败与 200 条上限未清理项均计入统计
+     - NgcSvc 与 M20.5 对齐：停止前保存原状态、校验确实停止后再删 NGC 容器，
+       结束后按原状态恢复；停止/恢复失败计入 Failed
+     - M04 历史写回修正：真实运行前将 PSReadLine 切换为 SaveNothing，
+       避免当前会话退出时把 ConsoleHost_history.txt 重新写回
+     - 测试真实性：新增 golden 测试真正调用 21 个 Invoke-Mxx 函数（文件/注册表/
+       服务/进程/Appx/WSL 全部 mock），断言模块被执行、顺序、统计与退出码一致；
+       补齐进程 kill/超时/拒绝退出、服务停止失败与恢复、事件日志、WSL 与 Appx 路径
+     - 发布闸门：CI 校验 tag ↔ VERSION ↔ 脚本常量 ↔ README 版本/发布日期；
+       Release 前执行 sha256sum -c；新增 .gitattributes 固定换行与编码
+     - 未纳入本批（下一批）：M07/M15/M19 的「整目录」粒度收敛（书签/私钥保留），
+       以及 Prefetch / Timeline(ActivitiesCache) / InputPersonalization 覆盖缺口
+     - 版本号同步：脚本 banner / README / VERSION
+
 ------------------------------------------------------------------------
 
 2.1.1 - 正确性与安全契约（A 批）:

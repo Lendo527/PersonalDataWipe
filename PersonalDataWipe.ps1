@@ -52,7 +52,8 @@
 
 .PARAMETER TestMode
     强制进入测试模式（等价于 WIPE_TEST_MODE=1）。
-    测试模式：零副作用扫描，保留兼容的 [TEST] 控制台输出与 transcript 日志。
+    测试模式：零破坏性副作用扫描，保留兼容的 [TEST] 控制台输出与脱敏摘要；
+    默认不启动 transcript。
 
 .PARAMETER DryRun
     计划模式：零副作用枚举当前作用域内会处理的目标，输出
@@ -71,8 +72,20 @@
 .PARAMETER Exclude
     排除指定模块，按模块 ID 或完整名称匹配。排除优先于 -Modules。
 
+.PARAMETER Transcript
+    显式开启 Start-Transcript。默认不启动 transcript，只写入脱敏的结构化摘要
+    （*.summary.json）；开启后的 transcript 在正常结束时会再次脱敏。
+
 .PARAMETER NoTranscript
-    不启动 Start-Transcript；仍会在日志目录写入脱敏的结构化 JSON 摘要。
+    兼容旧参数：强制不启动 transcript（默认行为）。与 -Transcript 同时使用时以本开关为准。
+
+.PARAMETER FullReport
+    仅与 -DryRun 配合：报告中保留原始路径（含用户名/机器名），并在报告首行提示含个人数据。
+    默认报告与控制台使用与日志一致的脱敏口径。
+
+.PARAMETER MaxReportTargets
+    仅与 -DryRun 配合：报告中逐目标明细的最大条数（默认 5000）。超出部分只计入汇总，
+    并在报告中标记 Truncated 与已省略条数。
 
 .PARAMETER LogPath
     自定义日志路径。默认写入 %ProgramData%\PersonalDataWipe\Logs，
@@ -110,14 +123,17 @@ param(
     [string]$ReportPath,
     [string[]]$Modules,
     [string[]]$Exclude,
+    [switch]$Transcript,
     [switch]$NoTranscript,
+    [switch]$FullReport,
+    [int]$MaxReportTargets = 5000,
     [string]$LogPath
 )
 
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.1.1"
+$script:Version = "2.2.0"
 $script:BuildDate = "2026-12-18"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -135,6 +151,8 @@ $script:TestMode = $false
 $script:TestModeExplicit = $false
 $script:DryRun = $false
 $script:DryRunTargets = @()
+$script:DryRunFullReport = $false
+$script:DryRunMaxTargets = 5000
 $script:CurrentModule = $null
 $script:ReportPath = $null
 $script:SummaryFile = $null
@@ -151,7 +169,10 @@ $script:Options = @{
     NonInteractive     = [bool]$NonInteractive
     AutoConfirm        = [bool]$Yes
     DryRun             = [bool]$DryRun
+    TranscriptEnabled  = [bool]($Transcript -and -not $NoTranscript -and -not $DryRun)
     NoTranscript       = [bool]$NoTranscript
+    FullReport         = [bool]$FullReport
+    MaxReportTargets   = $MaxReportTargets
     ReportPath         = $ReportPath
 }
 $script:AllowedPathRoots = @()
@@ -200,7 +221,10 @@ function New-WipeOptions {
         [switch]$NonInteractive,
         [switch]$Yes,
         [switch]$DryRun,
+        [switch]$Transcript,
         [switch]$NoTranscript,
+        [switch]$FullReport,
+        [int]$MaxReportTargets = 5000,
         [string]$ReportPath,
         [bool]$TestModeEnabled = $false
     )
@@ -214,7 +238,11 @@ function New-WipeOptions {
         NonInteractive     = [bool]$NonInteractive
         AutoConfirm        = [bool]$Yes
         DryRun             = [bool]$DryRun
+        # transcript 默认关闭；只有显式 -Transcript 且未同时 -NoTranscript / -DryRun 时开启
+        TranscriptEnabled  = [bool]($Transcript -and -not $NoTranscript -and -not $DryRun)
         NoTranscript       = [bool]$NoTranscript
+        FullReport         = [bool]$FullReport
+        MaxReportTargets   = $MaxReportTargets
         ReportPath         = $ReportPath
         # 测试模式 / 计划模式下一律不终止进程
         AllowProcessStop   = -not ($TestModeEnabled -or $DryRun)
@@ -610,16 +638,23 @@ function Write-WipeUtf8File {
 }
 
 # 生成 DryRun 计划报告（JSON 或文本），返回规范化后的绝对路径
+# 隐私口径：默认与日志一致（用户名/SID/用户目录/机器名脱敏）；-FullReport 才写原始路径，
+# 并在报告首行提示含个人数据。条数超过 -MaxReportTargets 时截断并标记。
 function Export-WipeDryRunReport {
     param(
         [string]$Path,
         [object[]]$Targets = $null,
-        [object[]]$Modules = @()
+        [object[]]$Modules = @(),
+        [switch]$FullReport,
+        [int]$MaxTargets = 5000
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if ($null -eq $Targets) { $Targets = @($script:DryRunTargets) }
+    if ($MaxTargets -le 0) { $MaxTargets = 5000 }
     $total = @($Targets).Count
     $summary = Get-DryRunSummary -Targets $Targets
+    $written = @($Targets | Select-Object -First $MaxTargets)
+    $omitted = $total - $written.Count
     $scope = [pscustomobject]@{
         AllUsers           = [bool]$script:Options.AllUsers
         IncludeOtherDrives = [bool]$script:Options.IncludeOtherDrives
@@ -629,31 +664,41 @@ function Export-WipeDryRunReport {
         IncludeVss         = [bool]$script:Options.IncludeVss
         Administrator      = [bool]$script:IsAdministrator
     }
-    $moduleRows = @()
-    foreach ($module in @($Modules)) {
-        $moduleTargets = @($Targets | Where-Object { $_.Module -eq $module.Id })
-        $moduleSummary = Get-DryRunSummary -Targets $moduleTargets
-        $moduleRows += [pscustomobject]@{
-            Id            = $module.Id
-            Name          = $module.Name
-            Total         = $moduleSummary.Total
-            WouldDelete   = $moduleSummary.WouldDelete
-            Skipped       = $moduleSummary.Skipped
-            RequiresAdmin = $moduleSummary.RequiresAdmin
-            ScopeExcluded = $moduleSummary.ScopeExcluded
+    $moduleRows = @(Get-DryRunModuleSummary -Targets $Targets -Modules $Modules -FullReport:$FullReport)
+    if ($FullReport) {
+        $warning = '本报告含原始个人数据（用户名/计算机名/绝对路径），请勿外发；核查后请删除。'
+        $header = '⚠️ ' + $warning
+    } else {
+        $warning = '本报告已脱敏（用户名/SID/用户目录/机器名），仍可能暴露软件与路径结构，请勿外发；核查后请删除。'
+        $header = '# PersonalDataWipe DryRun Plan（已脱敏）'
+    }
+    $targetRows = @()
+    foreach ($target in $written) {
+        $displayTarget = if ($FullReport) { $target.Target } else { Protect-WipeText -Text $target.Target }
+        $displayDetail = if ($FullReport) { $target.Detail } else { Protect-WipeText -Text $target.Detail }
+        $targetRows += [pscustomobject]@{
+            Module = $target.Module
+            Target = $displayTarget
+            Action = $target.Action
+            Status = $target.Status
+            Detail = $displayDetail
         }
     }
-    $warning = '此文件含个人数据位置，请勿外发；核查后请删除。'
-    $plan = [pscustomobject]@{
+    # 有序哈希：Warning 在 JSON 中保持第一个键，等价于“报告首行提示”
+    $plan = [ordered]@{
+        Warning     = $warning
+        FullReport  = [bool]$FullReport
         Tool        = 'PersonalDataWipe'
         Version     = $script:Version
         GeneratedAt = (Get-Date).ToString('o')
         Mode        = (Get-WipeRunModeText)
-        Warning     = $warning
         Scope       = $scope
         Summary     = $summary
+        Truncated   = ($omitted -gt 0)
+        Omitted     = $omitted
+        MaxTargets  = $MaxTargets
         Modules     = @($moduleRows)
-        Targets     = @($Targets | Select-Object Module, Target, Action, Status, Detail)
+        Targets     = @($targetRows)
     }
 
     $resolved = $Path
@@ -672,16 +717,17 @@ function Export-WipeDryRunReport {
         Write-WipeUtf8File -Path $resolved -Content $json
     } else {
         $lines = New-Object System.Collections.ArrayList
-        [void]$lines.Add('# PersonalDataWipe DryRun Plan')
+        [void]$lines.Add($header)
         [void]$lines.Add(('版本: {0}  生成时间: {1}  模式: {2}' -f $plan.Version, $plan.GeneratedAt, $plan.Mode))
-        [void]$lines.Add('')
-        [void]$lines.Add('⚠️ ' + $warning)
         [void]$lines.Add('')
         [void]$lines.Add(('汇总: 总目标 {0} | would-delete {1} | skipped {2} | requires-admin {3} | scope-excluded {4}' -f `
             $summary.Total, $summary.WouldDelete, $summary.Skipped, $summary.RequiresAdmin, $summary.ScopeExcluded))
+        if ($omitted -gt 0) {
+            [void]$lines.Add(('⚠️ 已截断：仅写出前 {0} 条，另有 {1} 条未写入（-MaxReportTargets 可调整；汇总按全量统计）' -f $MaxTargets, $omitted))
+        }
         [void]$lines.Add('')
-        foreach ($target in @($Targets)) {
-            [void]$lines.Add(('[{0}] {1} | {2} | {3} | {4}' -f $target.Module, $target.Status, $target.Action, $target.Target, $target.Detail))
+        foreach ($row in $targetRows) {
+            [void]$lines.Add(('[{0}] {1} | {2} | {3} | {4}' -f $row.Module, $row.Status, $row.Action, $row.Target, $row.Detail))
         }
         [void]$lines.Add('')
         [void]$lines.Add('⚠️ ' + $warning)
@@ -997,6 +1043,8 @@ function Initialize-WipeState {
     $script:TestModeExplicit = $false
     $script:DryRun = [bool]($Options.ContainsKey('DryRun') -and $Options.DryRun)
     $script:DryRunTargets = @()
+    $script:DryRunFullReport = [bool]($Options.ContainsKey('FullReport') -and $Options.FullReport)
+    $script:DryRunMaxTargets = if ($Options.ContainsKey('MaxReportTargets') -and [int]$Options.MaxReportTargets -gt 0) { [int]$Options.MaxReportTargets } else { 5000 }
     $script:CurrentModule = $null
     $script:SummaryFile = $null
     if ($Options.ContainsKey('ReportPath')) { $script:ReportPath = $Options.ReportPath } else { $script:ReportPath = $null }
@@ -1052,6 +1100,7 @@ function Add-ErrorItem {
 }
 
 # ========== 辅助：DryRun 目标记录 ==========
+# 目标按原样保存在内存（-FullReport 需要原始路径）；控制台与报告出口统一脱敏。
 function Add-DryRunTarget {
     param(
         [string]$Target,
@@ -1060,6 +1109,11 @@ function Add-DryRunTarget {
         [string]$Detail = ''
     )
     if (-not $script:DryRun) { return }
+    $allowedStatuses = @('would-delete', 'skipped', 'requires-admin', 'scope-excluded')
+    if ($allowedStatuses -notcontains $Status) {
+        # 未知状态会让汇总静默丢行，直接抛错由模块循环记录
+        throw "Add-DryRunTarget: 未知状态 '$Status'（允许：$($allowedStatuses -join ', ')）"
+    }
     $module = if ($script:CurrentModule) { $script:CurrentModule } else { 'Unknown' }
     $script:DryRunTargets += [PSCustomObject]@{
         Module = $module
@@ -1068,6 +1122,52 @@ function Add-DryRunTarget {
         Status = $Status
         Detail = $Detail
     }
+}
+
+# 按模块聚合 DryRun 目标（纯函数）：控制台只展示聚合行 + 少量样例，避免数万行刷屏
+function Get-DryRunModuleSummary {
+    param(
+        [object[]]$Targets = @(),
+        [object[]]$Modules = @(),
+        [switch]$FullReport,
+        [int]$SampleCount = 3
+    )
+    $moduleIds = @()
+    foreach ($module in @($Modules)) {
+        if ($module -and $module.Id) { $moduleIds += [string]$module.Id }
+    }
+    foreach ($target in @($Targets)) {
+        if ($target -and $target.Module -and ($moduleIds -notcontains [string]$target.Module)) {
+            $moduleIds += [string]$target.Module
+        }
+    }
+    $rows = @()
+    foreach ($id in $moduleIds) {
+        $moduleTargets = @($Targets | Where-Object { $_ -and [string]$_.Module -eq $id })
+        $summary = Get-DryRunSummary -Targets $moduleTargets
+        # 控制台/报告只展示有目标的模块，避免 21 行空表
+        if ($summary.Total -eq 0) { continue }
+        $samples = @()
+        foreach ($sample in @($moduleTargets | Select-Object -First ([math]::Max(0, $SampleCount)))) {
+            $sampleTarget = if ($FullReport) { $sample.Target } else { Protect-WipeText -Text $sample.Target }
+            $samples += ('[{0}] {1}' -f $sample.Status, $sampleTarget)
+        }
+        $name = $id
+        foreach ($module in @($Modules)) {
+            if ($module -and [string]$module.Id -eq $id) { $name = [string]$module.Name; break }
+        }
+        $rows += [pscustomobject]@{
+            Id            = $id
+            Name          = $name
+            Total         = $summary.Total
+            WouldDelete   = $summary.WouldDelete
+            Skipped       = $summary.Skipped
+            RequiresAdmin = $summary.RequiresAdmin
+            ScopeExcluded = $summary.ScopeExcluded
+            Samples       = @($samples)
+        }
+    }
+    return @($rows)
 }
 
 # ========== 辅助：日志输出 ==========
@@ -1469,9 +1569,13 @@ function Remove-PathWildcard {
     }
 }
 
-# ========== 辅助：服务状态快照 / 恢复（M20.5）==========
+# ========== 辅助：服务状态快照 / 恢复（M20.5 / M20.7）==========
+# 停止前记录原始状态（Status / StartType），结束后由 Restore-ServiceState 按原状态恢复。
 function Stop-ServiceTracked {
-    param([string[]]$Names)
+    param(
+        [string[]]$Names,
+        [string]$Stage = 'M20.5 Reg'
+    )
     $snapshots = @()
     foreach ($name in $Names) {
         $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
@@ -1486,14 +1590,17 @@ function Stop-ServiceTracked {
             Write-Log "  已停止服务: $name"
         } catch {
             Write-Log "  [WARN] 停止服务失败: $name - $($_.Exception.Message)" -Level "Warning"
-            Add-ErrorItem -Stage "M20.5 Reg" -Message "停止服务 $name 失败: $($_.Exception.Message)"
+            Add-ErrorItem -Stage $Stage -Message "停止服务 $name 失败: $($_.Exception.Message)"
         }
     }
     return $snapshots
 }
 
 function Restore-ServiceState {
-    param($Snapshots)
+    param(
+        $Snapshots,
+        [string]$Stage = 'M20.5 Reg'
+    )
     foreach ($snap in @($Snapshots)) {
         if (-not $snap) { continue }
         if ($snap.Status -ne 'Running') {
@@ -1505,7 +1612,7 @@ function Restore-ServiceState {
             Write-Log "  已恢复服务: $($snap.Name)"
         } catch {
             Write-Log "  [WARN] 恢复服务失败: $($snap.Name) - $($_.Exception.Message)" -Level "Error"
-            Add-ErrorItem -Stage "M20.5 Reg" -Message "恢复服务 $($snap.Name) 失败，请手工 Start-Service: $($_.Exception.Message)"
+            Add-ErrorItem -Stage $Stage -Message "恢复服务 $($snap.Name) 失败，请手工 Start-Service: $($_.Exception.Message)"
         }
     }
 }
@@ -1653,6 +1760,17 @@ function Invoke-M03Traces {
 # ---------- M04: 命令行历史与 PROFILE ----------
 function Invoke-M04CmdHistory {
     Write-Log "[M04] 清理命令行历史与 PROFILE..." "Step"
+    # PSReadLine 在会话内存中保留完整历史，退出时会写回 ConsoleHost_history.txt。
+    # 若只删文件，关闭窗口后历史会重新出现（含本次执行命令）。真实运行前先切换为
+    # SaveNothing，阻止当前会话退出时写回；测试 / 计划模式绝不修改会话选项。
+    if (-not $script:TestMode) {
+        try {
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction Stop
+            Write-Log "  已切换 PSReadLine 为 SaveNothing（本次会话退出时不再写回历史）" -Level "Info"
+        } catch {
+            Write-Log "  [WARN] 无法设置 PSReadLine SaveNothing，历史可能在会话退出时写回: $($_.Exception.Message)" -Level "Warning"
+        }
+    }
     # PowerShell PSReadLine 历史（Windows PowerShell 5.1 与 PowerShell 7 路径不同，均需清理）
     Remove-PathSafe -Path "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt" -Stage "M04 PSReadLine"
     Remove-PathSafe -Path "$env:APPDATA\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt" -Stage "M04 PSReadLine"
@@ -2292,7 +2410,8 @@ function Invoke-M20MicrosoftUltimate {
     } else {
         $runningOffice = @()
         foreach ($procName in $officeProcs) {
-            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+            # 过滤空值：Get-Process 在某些宿主/代理下可能返回单个 $null
+            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object { $_ })
             if ($procs.Count -gt 0) {
                 $runningOffice += $procName
                 foreach ($proc in $procs) { $proc.CloseMainWindow() | Out-Null }
@@ -2553,7 +2672,7 @@ function Invoke-M20MicrosoftUltimate {
     # Windows Hello
     Remove-PathSafe -Path "$env:LOCALAPPDATA\Microsoft\Windows\WinBio" -Stage "M20.7 WinHello"
     Remove-PathSafe -Path "$env:LOCALAPPDATA\Microsoft\Windows\AccountPictures" -Stage "M20.7 WinHello"
-    # NGC
+    # NGC：与 M20.5 一致——停服务前记录原状态，校验确实停止后再删容器，结束后按原状态恢复
     try {
         $ngcPath = "$env:LOCALAPPDATA\Microsoft\Ngc"
         if (Test-Path -LiteralPath $ngcPath) {
@@ -2563,17 +2682,31 @@ function Invoke-M20MicrosoftUltimate {
                 Add-DryRunTarget -Target 'NgcSvc' -Action 'StopService' -Status $ngcStatus
                 Add-DryRunTarget -Target $ngcPath -Action 'DeletePath' -Status $ngcStatus -Detail 'NGC 容器'
             } else {
+                $ngcSnapshots = @(Stop-ServiceTracked -Names @('NgcSvc') -Stage 'M20.7 NGC')
                 try {
-                    Stop-Service -Name "NgcSvc" -Force -ErrorAction SilentlyContinue
-                    Remove-PathSafe -Path $ngcPath -Stage "M20.7 NGC"
+                    $ngcNotStopped = @(Test-ServiceStopped -Names @('NgcSvc'))
+                    if ($ngcNotStopped.Count -gt 0) {
+                        Write-Log "  [ERROR] NgcSvc 未停止，已跳过 NGC 容器删除（避免删了又被重建）" -Level "Error"
+                        Add-ErrorItem -Stage "M20.7 NGC" -Message "NgcSvc 未停止，已跳过 NGC 容器删除: $($ngcNotStopped -join ', ')"
+                    } else {
+                        Remove-PathSafe -Path $ngcPath -Stage "M20.7 NGC"
+                    }
                 } finally {
-                    Start-Service -Name "NgcSvc" -ErrorAction SilentlyContinue
+                    # 原本 Stopped/Disabled 的服务不会被启动
+                    Restore-ServiceState -Snapshots $ngcSnapshots -Stage 'M20.7 NGC'
                 }
             }
         }
     } catch { Add-ErrorItem -Stage "M20.7 NGC" -Message $_.Exception.Message }
-    # 8. 系统事件日志（清除动作本身会写入 1102/104 事件，属已知限制）
-    Write-Log "[M20.8] 清理系统事件日志..." "Step"
+    # 事件日志（M20.8）已抽为收尾步骤：在所有模块与可选擦除之后执行，
+    # 避免清理后又被 M21 / cipher / vssadmin 写入新事件。
+    Write-Log "[M20] 完成" "Success"
+}
+
+# ---------- 收尾：系统事件日志（必须在所有模块与可选步骤之后）----------
+# 事件日志清除动作本身会写入 1102/104 事件，属已知限制。
+function Invoke-WipeEventLogCleanup {
+    Write-Log "[M20.8] 清理系统事件日志（收尾步骤）..." "Step"
     $logs = @("Application", "Security", "System", "Setup", "ForwardedEvents", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational", "Windows PowerShell")
     if ($script:TestMode) {
         Write-Log "  [TEST] 将清理系统事件日志（测试模式不执行）" -Level "Warning"
@@ -2583,9 +2716,8 @@ function Invoke-M20MicrosoftUltimate {
         $eventLogStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
         foreach ($logName in $logs) {
             Add-DryRunTarget -Target $logName -Action 'ClearEventLog' -Status $eventLogStatus
+            $script:Stats.Planned++
         }
-        $script:Stats.Planned++
-        Write-Log "[M20] 完成" "Success"
         return
     }
     foreach ($logName in $logs) {
@@ -2593,29 +2725,46 @@ function Invoke-M20MicrosoftUltimate {
         $clearResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("cl", $logName)
         if ($clearResult.Ok) {
             Write-Log "  已清空 $logName"
+            $script:Stats.Deleted++
         } else {
+            Write-Log "  [FAIL] 清空 $logName 失败（退出码 $($clearResult.Code)）" -Level "Error"
             Add-ErrorItem -Stage "M20.8 EventLog" -Message "$logName : wevtutil 退出码 $($clearResult.Code)"
         }
     }
-    # 额外枚举（限制数量避免耗时过长）
+    # 额外枚举（限制数量避免耗时过长）：跳过已清理的固定日志，失败计入统计
     try {
         $listResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("el")
         $extraLogs = @($listResult.Output | Where-Object {
-            "$_" -match "^(Microsoft-Windows|Security|System|Application)" -and "$_" -notmatch "/Debug$"
-        })
+            $name = "$_"
+            $name -match "^(Microsoft-Windows|Security|System|Application)" -and
+            $name -notmatch "/Debug$" -and
+            ($logs -notcontains $name)
+        } | Select-Object -Unique)
         $cleared = 0
+        $failed = 0
         $maxExtra = 200
+        $notCleared = @()
         foreach ($log in $extraLogs) {
             if ($cleared -ge $maxExtra) {
-                Write-Log "  达到上限 $maxExtra，停止额外清理（未清理的日志未记录）" -Level "Warning"
-                break
+                $notCleared += "$log"
+                continue
             }
             $extraResult = Invoke-NativeCommand -FilePath "wevtutil.exe" -Arguments @("cl", "$log")
-            if ($extraResult.Ok) { $cleared++ }
+            if ($extraResult.Ok) {
+                $cleared++
+                $script:Stats.Deleted++
+            } else {
+                $failed++
+                Write-Log "  [FAIL] 额外日志 $log 清理失败（退出码 $($extraResult.Code)）" -Level "Error"
+                Add-ErrorItem -Stage "M20.8 ExtraLogs" -Message "$log : wevtutil 退出码 $($extraResult.Code)"
+            }
         }
-        Write-Log "  额外清理 $cleared 个运营日志"
+        Write-Log "  额外清理 $cleared 个运营日志（失败 $failed）"
+        if ($notCleared.Count -gt 0) {
+            Write-Log "  达到上限 $maxExtra，未清理日志 $($notCleared.Count) 个（已写入摘要）" -Level "Warning"
+            Add-ErrorItem -Stage "M20.8 ExtraLogs" -Message "达到 $maxExtra 上限，$($notCleared.Count) 个运营日志未清理: $($notCleared -join ', ')"
+        }
     } catch { Add-ErrorItem -Stage "M20.8 ExtraLogs" -Message $_.Exception.Message }
-    Write-Log "[M20] 完成" "Success"
 }
 
 # ---------- M21: WSL 发行版内个人数据 ----------
@@ -2900,7 +3049,10 @@ function Start-PersonalDataWipe {
         [string]$ReportPath,
         [string[]]$Modules,
         [string[]]$Exclude,
+        [switch]$Transcript,
         [switch]$NoTranscript,
+        [switch]$FullReport,
+        [int]$MaxReportTargets = 5000,
         [string]$LogPath
     )
 
@@ -2932,13 +3084,28 @@ function Invoke-WipeMain {
         [string]$ReportPath,
         [string[]]$Modules,
         [string[]]$Exclude,
+        [switch]$Transcript,
         [switch]$NoTranscript,
+        [switch]$FullReport,
+        [int]$MaxReportTargets = 5000,
         [string]$LogPath
     )
 
     # ---------- 参数组合校验 ----------
     if ($ReportPath -and -not $DryRun) {
         Write-Host "[ERROR] -ReportPath 仅与 -DryRun 配合使用（实际清理不生成计划报告）" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+    if ($FullReport -and -not $DryRun) {
+        Write-Host "[ERROR] -FullReport 仅与 -DryRun 配合使用" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+    if ($MaxReportTargets -lt 1) {
+        Write-Host "[ERROR] -MaxReportTargets 必须是 >= 1 的整数" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+    if ($Transcript -and $NoTranscript) {
+        Write-Host "[ERROR] -Transcript 与 -NoTranscript 不能同时使用" -ForegroundColor Red
         return (Get-WipeExitCode -PrerequisiteFailed)
     }
 
@@ -2970,7 +3137,8 @@ function Invoke-WipeMain {
     $options = New-WipeOptions -AllUsers:$AllUsers -IncludeOtherDrives:$IncludeOtherDrives `
         -IncludeRemovable:$IncludeRemovable -SystemWide:$SystemWide -SecureErase:$SecureErase `
         -IncludeVss:$IncludeVss -NonInteractive:$NonInteractive -Yes:$Yes `
-        -DryRun:$DryRun -NoTranscript:$NoTranscript -ReportPath $ReportPath `
+        -DryRun:$DryRun -Transcript:$Transcript -NoTranscript:$NoTranscript `
+        -FullReport:$FullReport -MaxReportTargets $MaxReportTargets -ReportPath $ReportPath `
         -TestModeEnabled:$resolution.Enabled
     Initialize-WipeState -Options $options -TestModeEnabled $resolution.Enabled
     $script:TestModeExplicit = $testModeExplicit
@@ -3044,16 +3212,20 @@ function Invoke-WipeMain {
         try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
     } -SupportEvent -ErrorAction SilentlyContinue
 
-    # ---------- 启动日志（-NoTranscript / -DryRun 时跳过） ----------
-    if (-not $script:Options.NoTranscript -and -not $script:DryRun -and $script:LogFile) {
+    # ---------- 启动日志（默认不写 transcript；仅 -Transcript 且非 -DryRun 时开启） ----------
+    if ($script:Options.TranscriptEnabled -and $script:LogFile) {
         try {
             Start-Transcript -Path $script:LogFile -Force -ErrorAction Stop | Out-Null
             $script:TranscriptActive = $true
         } catch {
-            Write-Log "日志启动失败（继续执行；仍会写入脱敏摘要）: $($_.Exception.Message)" -Level "Warning"
+            Write-Log "transcript 启动失败（继续执行；仍会写入脱敏摘要）: $($_.Exception.Message)" -Level "Warning"
         }
-    } elseif ($script:Options.NoTranscript) {
-        Write-Log "[-NoTranscript] 已跳过 transcript，将只写脱敏结构化摘要" -Level "Info"
+    } elseif (-not $script:DryRun) {
+        if ($script:Options.NoTranscript) {
+            Write-Log "[-NoTranscript] 未启用 transcript，将只写脱敏结构化摘要" -Level "Info"
+        } else {
+            Write-Log "[默认] 未启用 transcript（需要完整控制台记录请显式加 -Transcript），将写入脱敏结构化摘要" -Level "Info"
+        }
     }
 
     $exitCode = 0
@@ -3068,8 +3240,10 @@ function Invoke-WipeMain {
         } elseif ($script:TestMode) {
             Write-Host "  [TEST MODE] 仅只读枚举与计划输出，不删除/不改注册表/不停服务/不杀进程" -ForegroundColor Magenta
         }
-        if ($script:Options.NoTranscript -and -not $script:DryRun) {
-            Write-Host "  [-NoTranscript] 不写 transcript，仅保留脱敏摘要" -ForegroundColor Magenta
+        if ($script:Options.TranscriptEnabled) {
+            Write-Host "  [-Transcript] 已启用 transcript（正常结束后会再次脱敏）" -ForegroundColor Magenta
+        } elseif (-not $script:DryRun) {
+            Write-Host "  [默认] 不写 transcript，仅保留脱敏结构化摘要（需要完整记录请加 -Transcript）" -ForegroundColor Magenta
         }
         Write-Host "========================================" -ForegroundColor Cyan
         Write-Host ""
@@ -3094,7 +3268,7 @@ function Invoke-WipeMain {
         }
         Write-Host ("   计划模式: {0} | 日志: {1}" -f `
             (Get-ScopeText $script:DryRun "启用(-DryRun)" "关闭"),
-            (Get-ScopeText (-not $script:Options.NoTranscript) "transcript + 脱敏摘要" "仅脱敏摘要(-NoTranscript)")) -ForegroundColor White
+            (Get-ScopeText $script:Options.TranscriptEnabled "transcript(-Transcript) + 脱敏摘要" "仅脱敏摘要（默认，不写 transcript）")) -ForegroundColor White
         Write-Host ""
         if (-not $script:TestMode) {
             Write-Host "⚠️ 逻辑删除声明：删除的数据在 SSD、云同步端、卷影副本、备份中可能仍可恢复" -ForegroundColor Red
@@ -3181,7 +3355,8 @@ function Invoke-WipeMain {
             }
         }
 
-        # ---------- 可选擦除步骤 ----------
+        # ---------- 可选擦除步骤（DryRun 目标归到 OPT，避免记到最后一个模块） ----------
+        $script:CurrentModule = 'OPT'
         if ($script:Options.SecureErase) {
             Invoke-SecureErase | Out-Null
         }
@@ -3189,13 +3364,50 @@ function Invoke-WipeMain {
             Invoke-VolumeShadowCleanup | Out-Null
         }
 
-        # ---------- DryRun：目标清单 + 报告导出 ----------
+        # ---------- 收尾步骤：事件日志必须在所有模块与可选擦除之后 ----------
+        # 否则 cipher / vssadmin / wsl 等步骤会在“清空事件日志”之后写入新事件。
+        # 仅当 M20 被选中时执行，保持 -Modules / -Exclude 的语义不变。
+        $eventLogSelected = @($selectedModules | Where-Object { $_.Id -eq 'M20' }).Count -gt 0
+        if ($eventLogSelected) {
+            $script:CurrentModule = 'M20.8'
+            $eventLogStart = Get-Date
+            $beforeEventDeleted = $script:Stats.Deleted
+            $beforeEventPlanned = $script:Stats.Planned
+            $beforeEventFailed = $script:Stats.Failed
+            $beforeEventSkipped = $script:Stats.Skipped
+            try {
+                Invoke-WipeEventLogCleanup | Out-Null
+            } catch {
+                Add-ErrorItem -Stage 'M20.8' -Message "事件日志清理异常: $($_.Exception.Message)"
+            }
+            $script:ModuleStats['M20.8'] = @{
+                Deleted = $script:Stats.Deleted - $beforeEventDeleted
+                Planned = $script:Stats.Planned - $beforeEventPlanned
+                Failed  = $script:Stats.Failed - $beforeEventFailed
+                Skipped = $script:Stats.Skipped - $beforeEventSkipped
+                Seconds = [math]::Round(((Get-Date) - $eventLogStart).TotalSeconds, 1)
+            }
+        }
+
+        # ---------- DryRun：按模块聚合 + 脱敏样例 + 报告导出 ----------
         if ($script:DryRun) {
             $planSummary = Get-DryRunSummary -Targets $script:DryRunTargets
             Write-Host ""
-            Write-Host ("📋 DryRun 目标清单（共 {0} 项）" -f $planSummary.Total) -ForegroundColor Cyan
+            Write-Host ("📋 DryRun 目标汇总（共 {0} 项；控制台按模块聚合，明细见报告）" -f $planSummary.Total) -ForegroundColor Cyan
             if ($planSummary.Total -gt 0) {
-                $script:DryRunTargets | Format-Table 模块, 目标, 动作, 状态, 详情 -AutoSize | Out-Host
+                $rows = @(Get-DryRunModuleSummary -Targets $script:DryRunTargets -Modules $selectedModules -FullReport:$script:DryRunFullReport)
+                $rows | Format-Table Id, Total, WouldDelete, Skipped, RequiresAdmin, ScopeExcluded -AutoSize | Out-Host
+                foreach ($row in $rows) {
+                    if (@($row.Samples).Count -gt 0) {
+                        Write-Host ("   {0} 样例: {1}" -f $row.Id, (@($row.Samples) -join ' ; ')) -ForegroundColor Gray
+                    }
+                }
+                if (-not $script:DryRunFullReport) {
+                    Write-Host "   目标路径已脱敏（-FullReport 可保留原始路径，请勿外发）" -ForegroundColor Yellow
+                }
+                if ($script:ReportPath) {
+                    Write-Host "   完整目标清单请查看报告（超过 -MaxReportTargets 会截断并标记）" -ForegroundColor Yellow
+                }
             } else {
                 Write-Host "   当前作用域未枚举到任何目标" -ForegroundColor White
             }
@@ -3203,9 +3415,14 @@ function Invoke-WipeMain {
                 $planSummary.WouldDelete, $planSummary.Skipped, $planSummary.RequiresAdmin, $planSummary.ScopeExcluded) -ForegroundColor Cyan
             if ($script:ReportPath) {
                 try {
-                    $reportFile = Export-WipeDryRunReport -Path $script:ReportPath -Targets $script:DryRunTargets -Modules $selectedModules
+                    $reportFile = Export-WipeDryRunReport -Path $script:ReportPath -Targets $script:DryRunTargets `
+                        -Modules $selectedModules -FullReport:$script:DryRunFullReport -MaxTargets $script:DryRunMaxTargets
                     Write-Host "📄 计划报告已导出: $reportFile" -ForegroundColor Green
-                    Write-Host "   注意：报告含个人数据位置，请勿外发" -ForegroundColor Yellow
+                    if ($script:DryRunFullReport) {
+                        Write-Host "   注意：报告含原始个人数据（用户名/机器名/绝对路径），请勿外发" -ForegroundColor Red
+                    } else {
+                        Write-Host "   报告已按日志口径脱敏（用户名/SID/用户目录/机器名）" -ForegroundColor Yellow
+                    }
                 } catch {
                     Write-Log "[ERROR] 计划报告导出失败: $($_.Exception.Message)" -Level "Error"
                     Add-ErrorItem -Stage "DryRun Report" -Message "计划报告导出失败: $($_.Exception.Message)"
@@ -3245,7 +3462,7 @@ function Invoke-WipeMain {
         if ($script:ModuleStats.Count -gt 0) {
             Write-Host "📊 各模块明细：" -ForegroundColor Cyan
             $moduleRows = @()
-            foreach ($mod in $selectedModules) {
+            foreach ($mod in @($selectedModules)) {
                 if ($script:ModuleStats.ContainsKey($mod.Id)) {
                     $s = $script:ModuleStats[$mod.Id]
                     if ($script:TestMode) {
@@ -3253,6 +3470,15 @@ function Invoke-WipeMain {
                     } else {
                         $moduleRows += [PSCustomObject]@{ 模块 = $mod.Id; 删除 = $s.Deleted; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
                     }
+                }
+            }
+            # 收尾的事件日志（M20.8）单独一行
+            if ($script:ModuleStats.ContainsKey('M20.8')) {
+                $s = $script:ModuleStats['M20.8']
+                if ($script:TestMode) {
+                    $moduleRows += [PSCustomObject]@{ 模块 = 'M20.8'; 计划 = $s.Planned; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
+                } else {
+                    $moduleRows += [PSCustomObject]@{ 模块 = 'M20.8'; 删除 = $s.Deleted; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
                 }
             }
             $moduleRows | Format-Table -AutoSize | Out-Host
@@ -3292,7 +3518,8 @@ function Invoke-WipeMain {
             Write-Host "   日志已脱敏（用户名/SID/用户目录），结构化摘要: $script:SummaryFile" -ForegroundColor Gray
             Write-Host "   注意：transcript 仍可能含目标路径，核查后请自行删除" -ForegroundColor Yellow
         } elseif ($script:SummaryFile) {
-            Write-Host "   Transcript 未启用（-NoTranscript 或启动失败），仅保留脱敏摘要: $script:SummaryFile" -ForegroundColor Gray
+            Write-Host "   Transcript 未启用（默认行为或启动失败），仅保留脱敏摘要: $script:SummaryFile" -ForegroundColor Gray
+            Write-Host "   需要完整控制台记录请显式加 -Transcript" -ForegroundColor Gray
         } else {
             Write-Host "   ⚠️ 日志/摘要未生成（日志目录不可写），上述输出即为全部记录" -ForegroundColor Yellow
         }

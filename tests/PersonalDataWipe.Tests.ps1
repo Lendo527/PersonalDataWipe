@@ -506,18 +506,20 @@ Describe '静态红线' {
 }
 
 Describe '版本一致性' {
-    It '脚本 / VERSION / README 版本号一致' {
+    It '脚本 / VERSION / README 版本号与发布日期一致（以脚本常量为唯一真相源）' {
         $versionFile = Join-Path $script:RepoRoot 'VERSION'
         $readmeFile = Join-Path $script:RepoRoot 'README.md'
         $versionText = Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8
         $readmeText = Get-Content -LiteralPath $readmeFile -Raw -Encoding UTF8
 
-        # 以脚本常量作为唯一真相源，避免版本号在 4 处手工同步
+        # 不在测试里硬编码版本号：发版时脚本常量改动，其余三处必须跟随
         $script:Version | Should -Match '^\d+\.\d+\.\d+$'
-        $script:Version | Should -Be '2.1.1'
+        $script:BuildDate | Should -Match '^\d{4}-\d{2}-\d{2}$'
         $versionText | Should -Match ([regex]::Escape("版本号: $($script:Version)"))
         $readmeText | Should -Match ([regex]::Escape("版本**: v$($script:Version)"))
+        $readmeText | Should -Match ([regex]::Escape("发布日期**: $($script:BuildDate)"))
         $script:SourceText | Should -Match ([regex]::Escape("`$script:Version = `"$($script:Version)`""))
+        $script:SourceText | Should -Match ([regex]::Escape("`$script:BuildDate = `"$($script:BuildDate)`""))
         # banner 使用变量而非硬编码，避免第四处漂移
         $script:SourceText | Should -Not -Match '版本: v6\.'
     }

@@ -2,10 +2,10 @@
 
 > Windows 个人数据清理工具 —— 换电脑 / 退租 / 二手出售前，批量清理本机个人痕迹与凭证。
 
-一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与完整日志，并内置**测试模式**供先扫描后删除。
+一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.1.1
+- **版本**: v2.2.0
 - **发布日期**: 2026-12-18
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
@@ -26,6 +26,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.2.0 修复摘要](#220-修复摘要)
 - [2.1.1 修复摘要](#211-修复摘要)
 - [从 1.x / 6.0 / 2.0 升级到 2.1.0](#从-1x--60--20-升级到-210)
 - [测试与 CI](#测试与-ci)
@@ -88,9 +89,10 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 .\PersonalDataWipe.ps1 [-AllUsers] [-IncludeOtherDrives] [-IncludeRemovable]
                        [-SystemWide] [-SecureErase] [-IncludeVss]
                        [-NonInteractive] [-Yes] [-TestMode]
-                       [-DryRun] [-ReportPath <path>]
+                       [-DryRun] [-ReportPath <path>] [-FullReport]
+                       [-MaxReportTargets <n>]
                        [-Modules <id|name,...>] [-Exclude <id|name,...>]
-                       [-NoTranscript] [-LogPath <path>]
+                       [-Transcript] [-NoTranscript] [-LogPath <path>]
 ```
 
 | 参数 | 作用 |
@@ -103,12 +105,15 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | `-IncludeVss` | 删除卷影副本；执行前需输入 `DELETE-VSS` 二次确认；测试模式跳过 |
 | `-NonInteractive` | 不进行任何交互（不 `Read-Host`、不 `pause`）；必须同时指定 `-Yes` |
 | `-Yes` | 跳过开始前的 Y/N 确认 |
-| `-TestMode` | 强制测试模式（等价于 `WIPE_TEST_MODE=1`）；保留 `[TEST]` 输出与 transcript |
-| `-DryRun` | 计划模式：零副作用枚举目标，输出模块/目标/动作/状态与汇总；不写 transcript |
-| `-ReportPath` | 仅与 `-DryRun` 配合：按扩展名导出 JSON（`.json`）或文本（其他）计划报告 |
+| `-TestMode` | 强制测试模式（等价于 `WIPE_TEST_MODE=1`）；保留 `[TEST]` 输出与脱敏摘要，默认不写 transcript |
+| `-DryRun` | 计划模式：零破坏性副作用枚举目标，输出模块/动作/状态与汇总；不写 transcript |
+| `-ReportPath` | 仅与 `-DryRun` 配合：按扩展名导出 JSON（`.json`）或文本（其他）计划报告；默认脱敏 |
+| `-FullReport` | 仅与 `-DryRun` 配合：报告中保留原始路径（用户名/机器名），首行提示含个人数据 |
+| `-MaxReportTargets` | 仅与 `-DryRun` 配合：逐目标明细上限（默认 5000）；超出时报告标记 `Truncated/Omitted` |
 | `-Modules` | 只执行指定模块，按 ID 或完整名称匹配，逗号分隔或重复传参 |
 | `-Exclude` | 排除指定模块，按 ID 或完整名称匹配；排除优先于选择 |
-| `-NoTranscript` | 不启动 `Start-Transcript`，仍写入脱敏结构化 JSON 摘要 |
+| `-Transcript` | 显式开启 `Start-Transcript`；正常结束后会对 transcript 再做一次脱敏 |
+| `-NoTranscript` | 兼容旧参数：强制关闭 transcript（默认行为）；与 `-Transcript` 同时使用会以退出码 4 中止 |
 | `-LogPath` | 自定义日志路径；默认 `%ProgramData%\PersonalDataWipe\Logs`，无权限时回退 |
 
 无参数运行时，行为与 2.0.0 一致（清理全部 21 个模块），但作用域仅限当前用户。
@@ -117,11 +122,12 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 
 | | `-TestMode` | `-DryRun` |
 |---|---|---|
-| 副作用 | 零副作用 | 零副作用 |
-| 控制台输出 | 兼容的 `[TEST][FOUND]` 明细 | 结构化目标清单 + 汇总 |
-| transcript | 默认生成（脱敏） | 不生成 |
-| 报告 | 无 | 可用 `-ReportPath` 导出 |
-| 进程枚举 | 不调用 `Get-Process` | 只读枚举，区分 would-delete / skipped |
+| 破坏性副作用 | 无（仅只读枚举） | 无（仅只读枚举） |
+| 会写入的文件 | 脱敏 `*.summary.json`（用 `-Transcript` 时另有脱敏 `.log`） | 仅 `-ReportPath` 指定的报告 |
+| 控制台输出 | 兼容的 `[TEST][FOUND]` 明细 | 按模块聚合的目标汇总 + 脱敏样例 |
+| transcript | 默认不生成（`-Transcript` 可开启） | 不生成 |
+| 报告 | 无 | 可用 `-ReportPath` 导出（默认脱敏） |
+| 进程枚举 | M20.1/M20.2 做只读枚举 | 只读枚举，区分 would-delete / skipped |
 
 两者可以组合；组合时仍以 `-DryRun` 的报告为准，且**不写 transcript**。
 
@@ -129,11 +135,11 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 
 ## DryRun 计划模式
 
-`-DryRun` 在**不产生任何副作用**的前提下枚举当前作用域内计划处理的目标：
+`-DryRun` 在**不产生任何破坏性副作用**的前提下枚举当前作用域内计划处理的目标：
 
 - 不删除文件、不写注册表、不停/启服务、不终止进程、不修改 Appx、不启动 WSL 发行版
 - 不启动 `Start-Transcript`，不向真实日志目标写入内容
-- 输出每个目标的 `模块 / 目标 / 动作 / 状态 / 详情` 与汇总
+- 输出每个目标的 `模块 / 动作 / 状态` 与按模块聚合的汇总
 - 状态固定为四种：`would-delete`、`skipped`、`requires-admin`、`scope-excluded`
 - 未提权时，服务/其他用户注册表/事件日志等目标标记为 `requires-admin`，而不是静默消失
 
@@ -143,26 +149,37 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 .\PersonalDataWipe.ps1 -DryRun -SystemWide -IncludeOtherDrives -ReportPath .\wipe-plan.json
 ```
 
-控制台输出示意：
+控制台输出示意（按模块聚合，只展示 3 条脱敏样例；明细写入报告）：
 
 ```
-📋 DryRun 目标清单（共 4 项）
-模块  目标                                              动作           状态
-----  ------------------------------------------------  -------------  --------------
-M01   %USERPROFILE%\AppData\Local\Temp\xxx              DeletePath     would-delete
-M07   %USERPROFILE%\AppData\Roaming\Mozilla\Profiles    DeletePath     skipped
-M05   C:\ProgramData\Thunder Network                    DeletePath     scope-excluded
-M20   Security                                          ClearEventLog  requires-admin
+📋 DryRun 目标汇总（共 4 项；控制台按模块聚合，明细见报告）
+Id   Total WouldDelete Skipped RequiresAdmin ScopeExcluded
+M01      1           1       0             0             0
+M05      1           0       0             0             1
+M07      1           0       1             0             0
+M20      1           0       0             1             0
+   M01 样例: [would-delete] %USERPROFILE%\AppData\Local\Temp\xxx
+   目标路径已脱敏（-FullReport 可保留原始路径，请勿外发）
 
 📊 DryRun 汇总：would-delete 1 | skipped 1 | requires-admin 1 | scope-excluded 1
 ```
 
-报告导出：
+### 报告隐私与体积
 
-- `-ReportPath .\wipe-plan.json` → JSON（含版本、模式、作用域、汇总、模块明细、逐目标清单）
-- `-ReportPath .\wipe-plan.txt` → 文本（人读版）
-- 报告首尾均含“此文件含个人数据位置，请勿外发”提示
-- `-ReportPath` 仅能与 `-DryRun` 一起使用；单独使用会以退出码 4 中止
+- **默认脱敏**：报告与控制台使用与日志一致的脱敏口径（用户名 `/` SID `/` 用户目录 `/` 机器名 → `<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），可直接归档或附到 Issue 前先自查
+- `-FullReport`：确需原始路径时显式开启，报告**首行**会提示“含原始个人数据（用户名/计算机名/绝对路径），请勿外发”
+- `-MaxReportTargets`：逐目标明细上限，默认 `5000`；超出部分仍计入汇总，报告写入 `Truncated: true`、`Omitted: N`，不会让用户误以为“只有 5000 个目标”
+- 报告格式：`-ReportPath .\wipe-plan.json` → JSON（`Warning` 为第一个键）；其他扩展名 → 文本（首行为隐私提示）
+
+```powershell
+# 默认脱敏，大机器上自动截断
+.\PersonalDataWipe.ps1 -DryRun -ReportPath .\wipe-plan.json
+
+# 需要原始路径做人工比对（不要在公网分享）
+.\PersonalDataWipe.ps1 -DryRun -FullReport -MaxReportTargets 20000 -ReportPath .\wipe-plan.raw.json
+```
+
+- `-ReportPath` / `-FullReport` 仅能与 `-DryRun` 一起使用；单独使用会以退出码 `4` 中止
 
 DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现非法路径/枚举失败为 `2`。
 
@@ -291,7 +308,8 @@ $env:WIPE_TEST_MODE = '1'
 
 ### 6. 执行完毕
 
-- 查看日志 `%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<时间戳>.log` 与同名 `.summary.json`（日志已脱敏，核查后请删除）
+- 查看脱敏摘要 `%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<时间戳>.summary.json`（核查后请删除）
+- 只有显式加 `-Transcript` 才会额外生成同名 `.log`；正常结束后会对 transcript 再做一次脱敏
 - 建议重启电脑后再次以测试模式跑一遍确认
 
 ---
@@ -367,11 +385,16 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 
 ## 日志位置与脱敏
 
-默认日志目录已移出被清理范围：
+默认（不写 transcript）只生成脱敏结构化摘要：
+
+```
+%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.summary.json
+```
+
+显式加 `-Transcript` 时，另生成同名 `.log`：
 
 ```
 %ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.log
-%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.summary.json
 ```
 
 回退顺序：
@@ -392,19 +415,22 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 - 机器名 → `<HOST>`
 - 凭据管理器只记录条目数量，**不记录 Target 值**
 - 正常结束后会对 transcript 文件再做一次脱敏，覆盖 `Start-Transcript` 自动写入的头部（用户名/机器名）
+- DryRun 报告与控制台使用同一脱敏口径，默认不输出真实用户名/机器名/绝对路径（`-FullReport` 例外）
 - 同时写出 `*.summary.json`：版本、模式、模块级删除/计划/失败/跳过/耗时、错误表；内容同样脱敏
 
-### `-NoTranscript`
+### `-Transcript`（默认关闭）与 `-NoTranscript`
+
+transcript 从 v2.2.0 起**默认关闭**：默认只写脱敏结构化摘要，避免在磁盘留下完整控制台记录。需要完整控制台文本时显式开启：
 
 ```powershell
-.\PersonalDataWipe.ps1 -NoTranscript
+.\PersonalDataWipe.ps1 -Transcript
 ```
 
-- 不启动 `Start-Transcript`
-- 仍写入 `*.summary.json` 结构化摘要
-- 适合不愿在磁盘留下完整控制台记录的场景
+- `-Transcript` 开启 `Start-Transcript`，正常结束后对文件再做一次脱敏
+- `-NoTranscript` 是兼容旧行为的显式关闭开关（默认即关闭）；两者同时使用会以退出码 4 中止
+- `-DryRun` 永远不写 transcript
 
-**边界说明**：`Start-Transcript` 的头部由 PowerShell 宿主直接写入，脚本只能在正常结束后二次脱敏；如果进程被强制结束、断电或宿主未刷新文件，尾部/头部可能保留原始用户名或机器名。任何日志/摘要都仍可能包含目标路径（已替换用户目录与 SID），核查后请自行删除。
+**强杀 / 断电边界**：`Start-Transcript` 的头部由 PowerShell 宿主直接写入，脚本只能在正常结束后二次脱敏；如果进程被强制结束（任务管理器结束进程、`Stop-Process -Force`）、断电、蓝屏或宿主未刷新文件，transcript 的头部/尾部可能保留原始用户名或机器名，且不会执行脱敏重写。此时请直接删除该 `.log` 文件；`.summary.json` 在正常结束时写入，强杀场景也可能缺失。任何日志/摘要都仍可能包含目标路径（已替换用户目录与 SID），核查后请自行删除。
 
 ---
 
@@ -474,7 +500,34 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - 目录 junction / 符号链接：从 v2.1.1 起改为自实现递归删除，**任意层级**遇到 reparse point 都只删除链接本身，不进入链接目标；文件树不再使用 `Remove-Item -Recurse`
 - Appx 重置会先保存 `AppxManifest.xml` 副本再删除，删除后用清单重新注册；若重注册失败会显式报错并计入失败项（退出码 2），需从 Microsoft Store / winget 重新安装该应用
 - 默认 Appx 清理名单已排除 `Microsoft.MicrosoftEdge.Stable`（该包通常不允许被移除）
-- `Start-Transcript` 只能做事后脱敏；强制结束进程/断电时头部可能保留原始用户名或机器名（见“日志位置与脱敏”的边界说明）
+- `Start-Transcript` 只能做事后脱敏；强制结束进程/断电时头部可能保留原始用户名或机器名（见“日志位置与脱敏”的边界说明）；v2.2.0 起默认不生成 transcript
+- M04 会在真实运行前把当前会话的 PSReadLine 切换为 `SaveNothing`，阻止会话退出时把 `ConsoleHost_history.txt` 写回；但 Windows Terminal / Snip & Sketch 会在关闭窗口时重建 `LocalState`，建议**先关闭所有终端窗口，再单独跑一次 `-Modules M04`**
+- 事件日志清理（M20.8）已移到所有模块、`-SecureErase`、`-IncludeVss` 之后执行；清除动作本身仍会写入 1102/104 事件
+- NgcSvc 停止前会保存原状态，删除后按原状态恢复；若原本为停止/禁用，不会被重新启动
+- 覆盖缺口（下一批）：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录；`Prefetch` / `Timeline(ActivitiesCache)` / `InputPersonalization` 尚未纳入（`C:\Windows\Prefetch` 受路径守卫限制），见 VERSION 2.2.0 记录
+
+---
+
+## 2.2.0 修复摘要
+
+v2.2.0 聚焦「测试真实性、DryRun 隐私、发布闸门、日志与事件顺序」，默认删除集合不变（事件日志时机、NgcSvc 恢复语义除外）。
+
+1. **测试真实性**：新增 golden 测试真正调用 21 个 `Invoke-Mxx`（文件/注册表/服务/进程/Appx/WSL 全部 mock），断言每个模块被执行、执行顺序、统计与退出码一致；补齐进程 kill/等待超时/拒绝退出、服务停止失败与恢复、事件日志、WSL、Appx 路径。
+2. **DryRun 隐私**：报告与控制台使用与日志一致的脱敏口径（用户名/SID/用户目录/机器名）；新增 `-FullReport` 保留原始路径并在报告首行提示含个人数据。
+3. **DryRun 体积护栏**：新增 `-MaxReportTargets`（默认 5000），超出写入 `Truncated/Omitted`；控制台改为按模块聚合 + 最多 3 条脱敏样例。
+4. **DryRun 状态校验**：`Add-DryRunTarget` 只接受四种状态，未知状态直接报错，避免汇总静默丢行。
+5. **transcript 默认关闭**：默认只写脱敏 `*.summary.json`；新增 `-Transcript` 显式开启并保留脱敏 transcript；`-NoTranscript` 兼容保留。
+6. **事件日志收尾**：M20.8 从 M20 内部抽为收尾步骤，在所有模块、`-SecureErase`、`-IncludeVss` 之后执行，避免清理后又被写入；失败与 200 条上限未清理项计入统计。
+7. **系统服务**：NgcSvc 与 M20.5 对齐——停止前保存原状态、校验确实停止后再删 NGC 容器、结束后按原状态恢复，失败计入 `Failed`。
+8. **M04 历史写回**：真实运行前把 PSReadLine 切换为 `SaveNothing`，阻止当前会话退出时把历史文件写回。
+9. **发布闸门**：CI 校验 tag ↔ VERSION ↔ 脚本常量 ↔ README 版本/发布日期；Release 前执行 `sha256sum -c`；新增 `.gitattributes` 固定 LF 与编码。
+
+### 升级注意（2.2.0）
+
+- 默认不再生成 `.log` transcript；需要完整控制台记录请显式加 `-Transcript`
+- DryRun 报告默认脱敏；需要原始路径时显式加 `-FullReport`，且不要外发该报告
+- 事件日志现在在全部模块与可选擦除之后清理，日志行序与 M20.8 统计归属会变化
+- NgcSvc 原本为停止/禁用时不会再被启动
 
 ---
 
@@ -516,16 +569,18 @@ v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没�
 - 路径边界（`.`、相对路径、盘符根、系统目录、通配符、上跳、junction）
 - 默认作用域与 `-AllUsers` / `-SystemWide` / `-IncludeOtherDrives` / `-IncludeRemovable` 开关
 - `-Modules` / `-Exclude` 选择、名称匹配、非法名称与排除优先
-- `-DryRun` 目标记录、四种状态、JSON/文本报告导出
-- 日志路径候选、`-NoTranscript`、脱敏函数与结构化摘要
-- 进程终止跳过（测试模式 / DryRun / 未开启进程终止）
+- **模块 golden**：真正调用 21 个 `Invoke-Mxx`，mock 文件/注册表/服务/进程/Appx/WSL，断言每个模块被执行、顺序、统计与退出码一致
+- **行为分支**：进程 kill / 等待超时 / 拒绝退出，服务停止失败与按原状态恢复，事件日志成功/失败/上限，WSL 探测/删除/复检，Appx 重置状态接线
+- `-DryRun` 目标记录、四种状态、默认脱敏、`-FullReport`、`-MaxReportTargets` 截断、JSON/文本报告
+- transcript 默认关闭、`-Transcript` 显式开启、与 `-NoTranscript`/`-DryRun` 的组合规则
+- 日志路径候选、脱敏函数与结构化摘要
 - 退出码与统计口径（Planned / Deleted / Failed / Skipped），以及 `Start-PersonalDataWipe` 的 0 / 2 / 4 收敛与 EOF 取消（3）
 - Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）、清单保存顺序与重注册失败
 - 安全递归删除（含 Windows 临时目录 junction 集成测试；无权限自动 skip）
 - `cipher /w` 盘符作用域、`-Modules` 顺序与空值、ISE 守卫、`-LogPath` 归一化、失败统计
 - 入口守卫、`$MyInvocation.InvocationName` 在 `-File` 与 dot-source 下的行为
 - 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用、文件树不用 `Remove-Item -Recurse`）
-- 版本号一致性（脚本 `$script:Version` 为唯一真相源，VERSION / README 跟随）
+- 版本号与发布日期一致性（脚本 `$script:Version` / `$script:BuildDate` 为唯一真相源）
 
 本地运行（Windows PowerShell 5.1 或 PowerShell 7）：
 
@@ -537,16 +592,23 @@ Invoke-Pester ./tests
 
 CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.1）与 `pwsh`（7）矩阵，分别执行语法解析与 Pester 5。**CI 只做解析、dot-source 与 mock 测试，不执行真实清理**。
 
+发布闸门（任何 push / PR 都会运行）：
+
+- `.github/scripts/verify-release.ps1` 校验 **脚本 `$script:Version` ↔ VERSION ↔ README 版本行 ↔ README 发布日期**；tag 推送时额外校验 **tag 名 ↔ 脚本版本**
+- 换行/编码门禁：脚本/文档必须是 **LF**，`PersonalDataWipe.ps1` 必须带 UTF-8 BOM（`.gitattributes` 固定）
+- `checksums` 作业生成 `SHA256SUMS.txt` 后立即执行 `sha256sum -c` 自校验
+- `release` 作业依赖 `release-gate` 与 `checksums`，上传前再次 `sha256sum -c`，并校验仓库中提交的 `SHA256SUMS.txt` 与本次构建一致；**闸门不通过不会上传资产**
+
 发布产物：
 
-- `SHA256SUMS.txt` 覆盖 `PersonalDataWipe.ps1`、`README.md`、`VERSION`
-- tag `v*` 触发 Release，自动上传 `SHA256SUMS.txt` 与脚本/文档
-- 校验和在 Linux 发布作业中对同一份 checkout 计算，与 Release 资产逐字节一致
+- `SHA256SUMS.txt` 覆盖 `PersonalDataWipe.ps1`、`README.md`、`VERSION`、`LICENSE`（仓库中提交一份，Release 资产使用 CI 生成的一份）
+- tag `v*` 触发 Release（非 draft、非 prerelease），自动上传 `SHA256SUMS.txt` 与脚本/文档/许可证
 - 校验方法（Windows PowerShell）：
 
 ```powershell
 Get-FileHash .\PersonalDataWipe.ps1 -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
+# 或 Linux/macOS：sha256sum -c SHA256SUMS.txt
 # 对比哈希值；校验和只防传输损坏，不防篡改
 ```
 
@@ -576,11 +638,19 @@ A: 可以。用 `-Modules M01,M07` 选择、`-Exclude M20,M21` 排除（支持 I
 
 ### Q: 怎么先看会删什么、但不真的删？
 
-A: 用 `-DryRun`。它不会删除/写注册表/停服务/杀进程/启动 WSL，输出每个目标的 `would-delete / skipped / requires-admin / scope-excluded` 状态与汇总；加 `-ReportPath .\wipe-plan.json` 可导出计划。
+A: 用 `-DryRun`。它不会删除/写注册表/停服务/杀进程/启动 WSL，输出按模块聚合的 `would-delete / skipped / requires-admin / scope-excluded` 汇总；加 `-ReportPath .\wipe-plan.json` 可导出计划（默认已脱敏，超过 `-MaxReportTargets` 会截断并标记）。
 
 ### Q: 日志里会不会泄露用户名或路径？
 
-A: 默认日志已移到 `%ProgramData%\PersonalDataWipe\Logs`，并对用户名、SID、用户目录、机器名做脱敏（`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），凭据只记录数量。`Start-Transcript` 头部的强杀场景无法保证完全脱敏，详见“日志位置与脱敏”的边界说明。
+A: 默认不生成 transcript，只写脱敏 `*.summary.json`；DryRun 报告/控制台同样对用户名、SID、用户目录、机器名做脱敏（`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），凭据只记录数量。需要原始路径时显式 `-FullReport`，报告首行会提示含个人数据。`-Transcript` 的强杀/断电场景无法保证完全脱敏，详见“日志位置与脱敏”的边界说明。
+
+### Q: 为什么默认没有 `.log` 文件了？
+
+A: v2.2.0 起 transcript 默认关闭，只写脱敏结构化摘要，减少磁盘上的完整控制台记录。需要完整文本时加 `-Transcript`；`-NoTranscript` 仍可用于显式关闭。
+
+### Q: 清完 PSReadLine 历史，关掉窗口怎么又出现了？
+
+A: v2.2.0 已在真实运行前把当前会话切换为 `SaveNothing`，阻止会话退出时写回；Windows Terminal / Snip & Sketch 仍会在关闭窗口时重建 `LocalState`。建议关闭所有终端后，再单独执行一次 `.\PersonalDataWipe.ps1 -Modules M04`。
 
 ### Q: 会不会删除系统文件导致 Windows 崩溃？
 
@@ -604,7 +674,7 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 
 ### 入口结构
 
-- 顶层 `param()` 声明全部参数（含 `-DryRun` / `-Modules` / `-Exclude` / `-NoTranscript` / `-ReportPath`）
+- 顶层 `param()` 声明全部参数（含 `-DryRun` / `-Modules` / `-Exclude` / `-Transcript` / `-NoTranscript` / `-ReportPath` / `-FullReport` / `-MaxReportTargets`）
 - `Start-PersonalDataWipe` 是外层包装：只负责把未处理的终止错误收敛到退出码 `2`
 - 全部可执行业务位于 `Invoke-WipeMain`（由 `Start-PersonalDataWipe` 以 `@PSBoundParameters` 调用）
 - 文件末尾守卫依次做 ISE 无参检测与入口判断：
@@ -624,9 +694,11 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 | `Protect-WipeText` | 日志/摘要脱敏（用户名、SID、用户目录、机器名） |
 | `Get-WipeLogPathCandidates` | 默认日志目录候选（ProgramData → Public → Temp） |
 | `Test-ProtectedWipeArtifact` | 防止删除当前日志/报告所在路径 |
-| `Add-DryRunTarget` | DryRun 目标记录（模块/目标/动作/状态） |
-| `Export-WipeDryRunReport` | JSON/文本计划报告导出 |
+| `Add-DryRunTarget` | DryRun 目标记录（模块/目标/动作/状态；状态白名单校验） |
+| `Get-DryRunModuleSummary` | DryRun 按模块聚合（控制台只展示聚合 + 3 条脱敏样例） |
+| `Export-WipeDryRunReport` | JSON/文本计划报告导出（默认脱敏、`-FullReport`、`-MaxReportTargets` 截断） |
 | `Write-WipeSummaryFile` | 脱敏结构化摘要 |
+| `Invoke-WipeEventLogCleanup` | 事件日志收尾（在所有模块与可选擦除之后执行） |
 | `Remove-PathSafe` | 断言 + 逐层 junction 防护 + 3 次重试删除 |
 | `Remove-TreeSafe` | 安全递归删除（逐层 reparse point，链接只删链接本身） |
 | `Get-WipeSecureEraseDrives` | `cipher /w` 目标盘符（系统盘 + 显式开关） |
@@ -637,7 +709,8 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 | `Test-WipeEntryAllowed` | 入口守卫（ISE 无参执行拒绝） |
 | `Remove-RegistryKey` | 注册表键删除（`-LiteralPath` 语义） |
 | `Remove-PathWildcard` | 通配符删除（父目录先过断言） |
-| `Stop-ProcessAndWait` | 进程终止并等待（测试模式 / 安全开关保护） |
+| `Stop-ProcessAndWait` | 进程终止并等待（测试模式 / 安全开关保护；kill / 超时 / 拒绝退出均有测试） |
+| `Stop-ServiceTracked` / `Restore-ServiceState` | 服务停止前快照、按原状态恢复（M20.5 / M20.7 NgcSvc） |
 | `Invoke-NativeCommand` | 原生命令包装，复位并校验退出码 |
 
 ---
