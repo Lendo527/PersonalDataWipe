@@ -14,6 +14,9 @@ jobs:
   pester:
     name: Pester (${{ matrix.name }})
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +32,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 确认 PowerShell 版本
-        shell: ${{ matrix.shell }}
         run: |
           Write-Host ($PSVersionTable | Out-String)
           if ([int]$PSVersionTable.PSVersion.Major -ne [int]'${{ matrix.expected_major }}') {
@@ -37,7 +39,6 @@ jobs:
           }
 
       - name: 语法解析（不执行脚本）
-        shell: ${{ matrix.shell }}
         run: |
           $errors = $null
           $tokens = $null
@@ -52,7 +53,6 @@ jobs:
           Write-Host "语法解析通过：0 错误"
 
       - name: 测试文件语法解析
-        shell: ${{ matrix.shell }}
         run: |
           $failed = 0
           Get-ChildItem ./tests -Filter *.ps1 -Recurse | ForEach-Object {
@@ -68,7 +68,6 @@ jobs:
           Write-Host "测试文件语法解析通过"
 
       - name: 安装 Pester 5
-        shell: ${{ matrix.shell }}
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
@@ -78,7 +77,6 @@ jobs:
           Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber
 
       - name: 运行 Pester（只读，不执行任何清理）
-        shell: ${{ matrix.shell }}
         run: |
           $pester = Get-Module -ListAvailable Pester |
             Where-Object { $_.Version.Major -eq 5 } |
