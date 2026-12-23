@@ -6,11 +6,35 @@ $script:Version 常量；本文件记录版本历史与变更追溯。
 每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
 tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 2.2.0
+版本号: 2.3.0
 
 
 版本历史:
 ------------------------------------------------------------------------
+
+2.3.0 - 确认页逐项列出删除内容（C 批）:
+     - 新增统一「计划枚举」Get-WipePlan：按已解析作用域、-Modules/-Exclude、
+       TestMode/DryRun 生成目标列表（模块 / 路径 / 动作 / 类型 / 大小 / 目录顶层条目数）；
+       与实际删除共用同一目标目录，用 Pester 一致性用例防止预览与实现漂移
+     - 新增确认页 Show-WipeConfirmationPreview：在 Y/N 之前按模块分组打印，
+       每个目标显示路径、类型、大小/条目数、状态标记（[PLAN]/[LINK]/[SCOPE]/
+       [PROTECT]/[ADMIN]/[MISSING]/[ERROR]）
+     - M07 浏览器 User Data、M15 ~/.ssh、M19 整目录目标展开顶层内容逐项列出
+       （文件名/子目录名、类型、大小；子目录给出条目数）；链接只显示链接本身
+       并标记不跟随，绝不枚举链接目标
+     - 新增 -PreviewLimit（默认 50，按每个模块的打印行数上限）与 -FullPreview
+       （不限条数并显示原始路径）；超出时打印「其余 N 项，使用 -FullPreview 查看」
+     - 控制台默认按日志口径脱敏（%USERPROFILE% / <USER> / <SID> / <HOST>），
+       仅 -FullPreview 显示原始路径
+     - 交互式确认默认展开完整预览再询问 Y/N；-Yes/-NonInteractive/TestMode/DryRun
+       只打印按模块汇总（-FullPreview 可展开）；DryRun 复用同一计划且保持零副作用
+     - 预览阶段不删除、不改注册表、不停服务、不杀进程；单个目标枚举失败标记
+       [ERROR] 并计入预览统计，不中断整个预览
+     - 保持整目录删除范围不变：M07/M15/M19 不收敛为分项删除，也不新增保留
+       书签 / SSH 私钥的行为；仅改善删除前的可见性
+     - Pester：新增 22 项计划枚举测试（展开、链接不跟随、截断、脱敏、-Yes 汇总、
+       DryRun 零副作用、枚举失败不中断、目录与实现一致性）
+     - 版本号同步：脚本 banner / README / VERSION
 
 2.2.0 - 测试真实性 / DryRun 隐私 / 发布闸门 / 日志默认值（B 批）:
      - transcript 默认关闭：默认只写脱敏结构化摘要（*.summary.json）；

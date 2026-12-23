@@ -87,6 +87,13 @@
     仅与 -DryRun 配合：报告中逐目标明细的最大条数（默认 5000）。超出部分只计入汇总，
     并在报告中标记 Truncated 与已省略条数。
 
+.PARAMETER PreviewLimit
+    确认页每个模块最多打印的条目行数（目标 + 展开的子项），默认 50。
+    超出时打印「其余 N 项，使用 -FullPreview 查看」。
+
+.PARAMETER FullPreview
+    确认页不限条数，并显示原始路径（含用户名/机器名）。默认预览按日志口径脱敏。
+
 .PARAMETER LogPath
     自定义日志路径。默认写入 %ProgramData%\PersonalDataWipe\Logs，
     无写权限时依次回退到 %PUBLIC%\PersonalDataWipe\Logs、临时目录。
@@ -127,14 +134,16 @@ param(
     [switch]$NoTranscript,
     [switch]$FullReport,
     [int]$MaxReportTargets = 5000,
+    [int]$PreviewLimit = 50,
+    [switch]$FullPreview,
     [string]$LogPath
 )
 
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.2.0"
-$script:BuildDate = "2026-12-18"
+$script:Version = "2.3.0"
+$script:BuildDate = "2026-12-23"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
 $script:DeleteRetryDelayMs = 500
@@ -173,8 +182,12 @@ $script:Options = @{
     NoTranscript       = [bool]$NoTranscript
     FullReport         = [bool]$FullReport
     MaxReportTargets   = $MaxReportTargets
+    PreviewLimit       = $PreviewLimit
+    FullPreview        = [bool]$FullPreview
     ReportPath         = $ReportPath
 }
+$script:PreviewLimit = $PreviewLimit
+$script:FullPreview = [bool]$FullPreview
 $script:AllowedPathRoots = @()
 $script:DisabledMachineRoots = @()
 
@@ -225,6 +238,8 @@ function New-WipeOptions {
         [switch]$NoTranscript,
         [switch]$FullReport,
         [int]$MaxReportTargets = 5000,
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
         [string]$ReportPath,
         [bool]$TestModeEnabled = $false
     )
@@ -243,6 +258,8 @@ function New-WipeOptions {
         NoTranscript       = [bool]$NoTranscript
         FullReport         = [bool]$FullReport
         MaxReportTargets   = $MaxReportTargets
+        PreviewLimit       = $PreviewLimit
+        FullPreview        = [bool]$FullPreview
         ReportPath         = $ReportPath
         # 测试模式 / 计划模式下一律不终止进程
         AllowProcessStop   = -not ($TestModeEnabled -or $DryRun)
@@ -1045,6 +1062,8 @@ function Initialize-WipeState {
     $script:DryRunTargets = @()
     $script:DryRunFullReport = [bool]($Options.ContainsKey('FullReport') -and $Options.FullReport)
     $script:DryRunMaxTargets = if ($Options.ContainsKey('MaxReportTargets') -and [int]$Options.MaxReportTargets -gt 0) { [int]$Options.MaxReportTargets } else { 5000 }
+    $script:PreviewLimit = if ($Options.ContainsKey('PreviewLimit') -and [int]$Options.PreviewLimit -gt 0) { [int]$Options.PreviewLimit } else { 50 }
+    $script:FullPreview = [bool]($Options.ContainsKey('FullPreview') -and $Options.FullPreview)
     $script:CurrentModule = $null
     $script:SummaryFile = $null
     if ($Options.ContainsKey('ReportPath')) { $script:ReportPath = $Options.ReportPath } else { $script:ReportPath = $null }
@@ -1168,6 +1187,1046 @@ function Get-DryRunModuleSummary {
         }
     }
     return @($rows)
+}
+
+# ============================================================
+# 计划枚举（确认页与 -DryRun 共用；只读，绝不删除/写入）
+# ============================================================
+# 说明：目录只描述「将会处理什么」，不参与删除决策。实际删除路径与顺序
+# 仍由各 Invoke-Mxx 中的 Remove-PathSafe / Remove-RegistryKey 决定；
+# tests 中的一致性用例会校验目录与模块内字面量目标不漂移。
+# 占位符：%VAR% 由环境变量展开，{SID} 由当前用户 SID 展开。
+$script:WipePlanCatalog = [ordered]@{
+    'M01' = @(
+        @{ Kind = 'children'; Path = '%TEMP%'; Stage = 'M01 Temp' }
+        @{ Kind = 'children'; Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M01 Temp' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db'; Stage = 'M01 Temp' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache_*.db'; Stage = 'M01 Temp' }
+        @{ Path = '%LOCALAPPDATA%\IconCache.db'; Stage = 'M01 Temp' }
+    )
+    'M02' = @(
+        @{ Kind = 'dynamic'; Path = '%SystemDrive%\$Recycle.Bin'; Action = 'ClearRecycleBin'; Stage = 'M02 RecycleBin'; Detail = '按盘符动态枚举回收站（其他盘需 -IncludeOtherDrives，可移动盘需 -IncludeRemovable）' }
+    )
+    'M03' = @(
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent'; Stage = 'M03 Recent' }
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations'; Stage = 'M03 Recent' }
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\CustomDestinations'; Stage = 'M03 Recent' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M03 Cache' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\History'; Stage = 'M03 Cache' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\Clipboard'; Stage = 'M03 Clipboard' }
+        @{ Kind = 'command'; Path = '剪贴板内容'; Action = 'ClearClipboard'; Stage = 'M03 Clipboard' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Word\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Excel\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\PowerPoint\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Word\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Excel\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\PowerPoint\File MRU'; Stage = 'M03 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoComplete'; Stage = 'M03 AutoC' }
+    )
+    'M04' = @(
+        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine' }
+        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine' }
+        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine' }
+        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'; Stage = 'M04 RunMRU' }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm' }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm' }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.ScreenSketch_8wekyb3d8bbwe\LocalState'; Stage = 'M04 SnipSketch' }
+        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\profile.ps1'; Stage = 'M04 Profile' }
+        @{ Path = '%USERPROFILE%\Documents\PowerShell\profile.ps1'; Stage = 'M04 Profile' }
+        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile' }
+        @{ Path = '%USERPROFILE%\Documents\PowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile' }
+        @{ Path = '%USERPROFILE%\.python_history'; Stage = 'M04 Profile' }
+    )
+    'M05' = @(
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\DownloadManager'; Stage = 'M05 IDM' }
+        @{ Path = '%APPDATA%\Thunder'; Stage = 'M05 Thunder' }
+        @{ Path = '%APPDATA%\Thunder Network'; Stage = 'M05 Thunder' }
+        @{ Path = '%LOCALAPPDATA%\Thunder'; Stage = 'M05 Thunder' }
+        @{ Path = '%ProgramData%\Thunder Network'; Stage = 'M05 Thunder' }
+        @{ Path = '%APPDATA%\qBittorrent\qBittorrent.ini'; Stage = 'M05 BT' }
+        @{ Path = '%APPDATA%\qBittorrent\qBittorrent-data.ini'; Stage = 'M05 BT' }
+        @{ Path = '%APPDATA%\uTorrent'; Stage = 'M05 BT' }
+        @{ Path = '%APPDATA%\BitTorrent'; Stage = 'M05 BT' }
+    )
+    'M06' = @(
+        @{ Path = '%APPDATA%\Snipaste'; Stage = 'M06 Screenshot' }
+        @{ Path = '%APPDATA%\ShareX'; Stage = 'M06 Screenshot' }
+        @{ Path = '%APPDATA%\Everything\Everything.ini'; Stage = 'M06 Everything' }
+        @{ Path = '%LOCALAPPDATA%\Everything'; Stage = 'M06 Everything' }
+        @{ Path = '%APPDATA%\Listary'; Stage = 'M06 Listary' }
+        @{ Path = '%LOCALAPPDATA%\Listary'; Stage = 'M06 Listary' }
+    )
+    'M07' = @(
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data'; Stage = 'M07 Edge' }
+        @{ Path = '%LOCALAPPDATA%\Google\Chrome\User Data'; Stage = 'M07 Chrome' }
+        @{ Path = '%APPDATA%\Mozilla\Firefox\Profiles'; Stage = 'M07 Firefox' }
+        @{ Path = '%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data'; Stage = 'M07 Brave' }
+        @{ Path = '%APPDATA%\Opera Software\Opera Stable'; Stage = 'M07 Opera' }
+        @{ Path = '%LOCALAPPDATA%\Vivaldi\User Data'; Stage = 'M07 Vivaldi' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Edge\Profiles'; Stage = 'M07 Edge' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data - Recreate'; Stage = 'M07 Edge' }
+        @{ Path = '%APPDATA%\Mozilla\Firefox\profiles.ini'; Stage = 'M07 Firefox' }
+    )
+    'M08' = @(
+        @{ Path = '%USERPROFILE%\Documents\Tencent Files'; Stage = 'M08 QQ' }
+        @{ Path = '%APPDATA%\Tencent\QQ'; Stage = 'M08 QQ' }
+        @{ Path = '%LOCALAPPDATA%\Tencent\QQ'; Stage = 'M08 QQ' }
+        @{ Path = '%USERPROFILE%\Documents\WeChat Files'; Stage = 'M08 WeChat' }
+        @{ Path = '%APPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat' }
+        @{ Path = '%LOCALAPPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat' }
+        @{ Path = '%USERPROFILE%\Documents\WXWork'; Stage = 'M08 WXWork' }
+        @{ Path = '%APPDATA%\Tencent\WXWork'; Stage = 'M08 WXWork' }
+        @{ Path = '%APPDATA%\Telegram Desktop'; Stage = 'M08 Telegram' }
+        @{ Path = '%LOCALAPPDATA%\Telegram Desktop'; Stage = 'M08 Telegram' }
+        @{ Path = '%APPDATA%\discord'; Stage = 'M08 Discord' }
+        @{ Path = '%LOCALAPPDATA%\discord'; Stage = 'M08 Discord' }
+        @{ Path = '%APPDATA%\Slack'; Stage = 'M08 Slack' }
+        @{ Path = '%LOCALAPPDATA%\Slack'; Stage = 'M08 Slack' }
+        @{ Path = '%APPDATA%\DingTalk'; Stage = 'M08 WorkIM' }
+        @{ Path = '%LOCALAPPDATA%\DingTalk'; Stage = 'M08 WorkIM' }
+        @{ Path = '%APPDATA%\Lark'; Stage = 'M08 WorkIM' }
+        @{ Path = '%LOCALAPPDATA%\Lark'; Stage = 'M08 WorkIM' }
+        @{ Path = '%APPDATA%\Feishu'; Stage = 'M08 WorkIM' }
+    )
+    'M09' = @(
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook' }
+        @{ Path = '%APPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook' }
+        @{ Path = '%APPDATA%\Thunderbird\Profiles'; Stage = 'M09 Thunderbird' }
+        @{ Path = '%APPDATA%\Thunderbird\profiles.ini'; Stage = 'M09 Thunderbird' }
+        @{ Path = '%APPDATA%\Thunderbird\registry.dat'; Stage = 'M09 Thunderbird' }
+        @{ Path = '%APPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail' }
+        @{ Path = '%LOCALAPPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail' }
+        @{ Path = '%APPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail' }
+        @{ Path = '%LOCALAPPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail' }
+    )
+    'M10' = @(
+        @{ Path = '%USERPROFILE%\Documents\BaiduNetdiskDownload'; Stage = 'M10 Baidu' }
+        @{ Path = '%APPDATA%\baidu\BaiduNetdisk'; Stage = 'M10 Baidu' }
+        @{ Path = '%LOCALAPPDATA%\BaiduNetdisk'; Stage = 'M10 Baidu' }
+        @{ Path = '%LOCALAPPDATA%\Nutstore'; Stage = 'M10 Nutstore' }
+        @{ Path = '%APPDATA%\Nutstore'; Stage = 'M10 Nutstore' }
+        @{ Path = '%USERPROFILE%\Documents\Nutstore Files'; Stage = 'M10 Nutstore' }
+        @{ Path = '%USERPROFILE%\Dropbox'; Stage = 'M10 Dropbox' }
+        @{ Path = '%APPDATA%\Dropbox'; Stage = 'M10 Dropbox' }
+        @{ Path = '%LOCALAPPDATA%\Dropbox'; Stage = 'M10 Dropbox' }
+        @{ Path = '%APPDATA%\alibaba'; Stage = 'M10 Aliyun' }
+        @{ Path = '%LOCALAPPDATA%\AliyunDrive'; Stage = 'M10 Aliyun' }
+        @{ Path = '%LOCALAPPDATA%\aDrive'; Stage = 'M10 Aliyun' }
+    )
+    'M11' = @(
+        @{ Path = '%APPDATA%\Zoom'; Stage = 'M11 Zoom' }
+        @{ Path = '%LOCALAPPDATA%\Zoom'; Stage = 'M11 Zoom' }
+        @{ Path = '%APPDATA%\Microsoft\Teams\Cache'; Stage = 'M11 Teams' }
+        @{ Path = '%APPDATA%\Microsoft\Teams\GPUCache'; Stage = 'M11 Teams' }
+        @{ Path = '%APPDATA%\Microsoft\Teams\Local Storage'; Stage = 'M11 Teams' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\Microsoft\Teams'; Stage = 'M11 MSTeams' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\LBStorage'; Stage = 'M11 MSTeams' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\AC'; Stage = 'M11 MSTeams' }
+        @{ Path = '%APPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet' }
+        @{ Path = '%LOCALAPPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet' }
+        @{ Path = '%APPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx' }
+        @{ Path = '%LOCALAPPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx' }
+        @{ Path = '%APPDATA%\obs-studio'; Stage = 'M11 OBS' }
+        @{ Path = '%APPDATA%\OBS'; Stage = 'M11 OBS' }
+    )
+    'M12' = @(
+        @{ Path = '%APPDATA%\obsidian'; Stage = 'M12 Obsidian' }
+        @{ Path = '%APPDATA%\Obsidian'; Stage = 'M12 Obsidian' }
+        @{ Path = '%APPDATA%\Notion'; Stage = 'M12 Notion' }
+        @{ Path = '%LOCALAPPDATA%\Notion'; Stage = 'M12 Notion' }
+        @{ Path = '%APPDATA%\Evernote'; Stage = 'M12 Evernote' }
+        @{ Path = '%LOCALAPPDATA%\Evernote'; Stage = 'M12 Evernote' }
+        @{ Path = '%USERPROFILE%\Documents\Evernote'; Stage = 'M12 Evernote' }
+        @{ Path = '%APPDATA%\WizNote'; Stage = 'M12 WizNote' }
+        @{ Path = '%LOCALAPPDATA%\WizNote'; Stage = 'M12 WizNote' }
+    )
+    'M13' = @(
+        @{ Path = '%APPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd' }
+        @{ Path = '%LOCALAPPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd' }
+        @{ Path = '%APPDATA%\Sticky Password'; Stage = 'M13 StickyPwd' }
+        @{ Path = '%LOCALAPPDATA%\Sticky Password'; Stage = 'M13 StickyPwd' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Lamantine'; Stage = 'M13 StickyPwd' }
+        @{ Path = '%APPDATA%\1Password'; Stage = 'M13 1Password' }
+        @{ Path = '%LOCALAPPDATA%\1Password'; Stage = 'M13 1Password' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\AgileBits.1Password_*'; Stage = 'M13 1Password' }
+        @{ Path = '%APPDATA%\Bitwarden'; Stage = 'M13 Bitwarden' }
+        @{ Path = '%LOCALAPPDATA%\Bitwarden'; Stage = 'M13 Bitwarden' }
+        @{ Path = '%APPDATA%\KeePass'; Stage = 'M13 KeePass' }
+        @{ Path = '%APPDATA%\KeePassXC'; Stage = 'M13 KeePass' }
+        @{ Path = '%LOCALAPPDATA%\KeePassXC'; Stage = 'M13 KeePass' }
+        @{ Path = '%LOCALAPPDATA%\LastPass'; Stage = 'M13 LastPass' }
+    )
+    'M14' = @(
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NaviCat'; Stage = 'M14 Navicat' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NavicatPremium'; Stage = 'M14 Navicat' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\Navicat'; Stage = 'M14 Navicat' }
+        @{ Kind = 'children'; Path = '%APPDATA%\PremiumSoft'; Stage = 'M14 Navicat' }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver'; Stage = 'M14 DBeaver' }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver-credentials.json'; Stage = 'M14 DBeaver' }
+        @{ Path = '%APPDATA%\DBeaverData\credentials-config.json'; Stage = 'M14 DBeaver' }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\.metadata'; Stage = 'M14 DBeaver' }
+        @{ Path = '%APPDATA%\Microsoft\SQL Server Management Studio'; Stage = 'M14 SSMS' }
+        @{ Kind = 'dynamic'; Path = 'HKCU:\Software\Microsoft\SQL Server Management Studio\*\*'; Action = 'DeleteRegistryKey'; Stage = 'M14 SSMS'; Detail = '按 Server/Connection 子键只读枚举' }
+        @{ Path = '%APPDATA%\MySQL\Workbench'; Stage = 'M14 MySQLWB' }
+        @{ Path = '%APPDATA%\Redis Desktop Manager'; Stage = 'M14 NoSQL' }
+        @{ Path = '%APPDATA%\RedisInsight'; Stage = 'M14 NoSQL' }
+        @{ Path = '%USERPROFILE%\.redisinsight'; Stage = 'M14 NoSQL' }
+        @{ Path = '%APPDATA%\3T Software Labs'; Stage = 'M14 NoSQL' }
+        @{ Path = '%APPDATA%\Robomongo'; Stage = 'M14 NoSQL' }
+        @{ Path = '%LOCALAPPDATA%\Robomongo'; Stage = 'M14 NoSQL' }
+    )
+    'M15' = @(
+        @{ Kind = 'children'; Path = '%USERPROFILE%\.ssh'; Stage = 'M15 SSH' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\Sessions'; Stage = 'M15 PuTTY' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\SshHostKeys'; Stage = 'M15 PuTTY' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTYJumper\Sessions'; Stage = 'M15 PuTTY' }
+        @{ Path = '%APPDATA%\WinSCP.ini'; Stage = 'M15 WinSCP' }
+        @{ Path = '%APPDATA%\WinSCP\WinSCP.ini'; Stage = 'M15 WinSCP' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Martin Prikryl\WinSCP 2'; Stage = 'M15 WinSCP' }
+        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MobaXterm.ini'; Stage = 'M15 MobaXterm' }
+        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MxtSessions.ini'; Stage = 'M15 MobaXterm' }
+        @{ Path = '%APPDATA%\MobaXterm'; Stage = 'M15 MobaXterm' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Default'; Stage = 'M15 RDP' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Servers'; Stage = 'M15 RDP' }
+        @{ Path = '%APPDATA%\TeamViewer'; Stage = 'M15 TV' }
+        @{ Path = '%LOCALAPPDATA%\TeamViewer'; Stage = 'M15 TV' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\TeamViewer'; Stage = 'M15 TV' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Wow6432Node\TeamViewer'; Stage = 'M15 TV' }
+        @{ Path = '%APPDATA%\AnyDesk'; Stage = 'M15 AnyDesk' }
+        @{ Path = '%LOCALAPPDATA%\AnyDesk'; Stage = 'M15 AnyDesk' }
+        @{ Path = '%ProgramData%\AnyDesk'; Stage = 'M15 AnyDesk' }
+        @{ Path = '%APPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
+        @{ Path = '%LOCALAPPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
+        @{ Path = '%ProgramData%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
+        @{ Path = '%APPDATA%\ToDesk'; Stage = 'M15 ToDesk' }
+        @{ Path = '%LOCALAPPDATA%\ToDesk'; Stage = 'M15 ToDesk' }
+        @{ Path = '%ProgramData%\ToDesk'; Stage = 'M15 ToDesk' }
+        @{ Path = '%APPDATA%\RustDesk'; Stage = 'M15 RustDesk' }
+        @{ Path = '%LOCALAPPDATA%\RustDesk'; Stage = 'M15 RustDesk' }
+        @{ Path = '%ProgramData%\RustDesk'; Stage = 'M15 RustDesk' }
+        @{ Path = '%APPDATA%\FileZilla\recentservers.xml'; Stage = 'M15 FileZilla' }
+        @{ Path = '%APPDATA%\FileZilla\sitemanager.xml'; Stage = 'M15 FileZilla' }
+        @{ Path = '%APPDATA%\FileZilla\filezilla.xml'; Stage = 'M15 FileZilla' }
+    )
+    'M16' = @(
+        @{ Path = '%APPDATA%\UnityHub'; Stage = 'M16 Unity' }
+        @{ Path = '%APPDATA%\UnityHub-Secondary'; Stage = 'M16 Unity' }
+        @{ Path = '%USERPROFILE%\.unity'; Stage = 'M16 Unity' }
+        @{ Path = '%LOCALAPPDATA%\Unity'; Stage = 'M16 Unity' }
+        @{ Path = '%ProgramData%\Unity'; Stage = 'M16 Unity' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Unity Technologies'; Stage = 'M16 Unity' }
+        @{ Path = '%APPDATA%\Steam'; Stage = 'M16 Steam' }
+        @{ Path = '%LOCALAPPDATA%\Steam'; Stage = 'M16 Steam' }
+        @{ Kind = 'dynamic'; Path = '<SteamPath>\config'; Stage = 'M16 Steam'; Detail = 'SteamPath 来自 HKCU\Software\Valve\Steam（只读）' }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Config'; Stage = 'M16 Epic' }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Logs'; Stage = 'M16 Epic' }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\webengine'; Stage = 'M16 Epic' }
+        @{ Path = '%APPDATA%\Battle.net'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%LOCALAPPDATA%\Battle.net'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%ProgramData%\Electronic Arts'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%LOCALAPPDATA%\Electronic Arts'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\save'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\logs'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%APPDATA%\Riot Client'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%LOCALAPPDATA%\Riot Client'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%ProgramData%\GOG.com'; Stage = 'M16 GamePlatform' }
+        @{ Path = '%APPDATA%\Adobe'; Stage = 'M16 Adobe' }
+        @{ Path = '%LOCALAPPDATA%\Adobe'; Stage = 'M16 Adobe' }
+        @{ Path = '%USERPROFILE%\.adobe'; Stage = 'M16 Adobe' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Adobe\Adobe\Common'; Stage = 'M16 Adobe' }
+        @{ Path = '%APPDATA%\Figma'; Stage = 'M16 Figma' }
+        @{ Path = '%LOCALAPPDATA%\Figma'; Stage = 'M16 Figma' }
+        @{ Path = '%APPDATA%\.minecraft\launcher_accounts.json'; Stage = 'M16 MC' }
+        @{ Path = '%APPDATA%\.minecraft\launcher_profiles.json'; Stage = 'M16 MC' }
+        @{ Path = '%APPDATA%\.minecraft\servers.dat'; Stage = 'M16 MC' }
+        @{ Path = '%APPDATA%\.minecraft\logs'; Stage = 'M16 MC' }
+    )
+    'M17' = @(
+        @{ Path = '%USERPROFILE%\OpenVPN'; Stage = 'M17 OpenVPN' }
+        @{ Path = '%ProgramFiles%\OpenVPN\config'; Stage = 'M17 OpenVPN' }
+        @{ Path = '%ProgramFiles(x86)%\OpenVPN\config'; Stage = 'M17 OpenVPN' }
+        @{ Path = '%APPDATA%\WireGuard'; Stage = 'M17 WG' }
+        @{ Path = '%USERPROFILE%\.config\clash'; Stage = 'M17 Clash' }
+        @{ Path = '%APPDATA%\clash'; Stage = 'M17 Clash' }
+        @{ Path = '%APPDATA%\io.github.clash-verge-rev.clash-verge-rev'; Stage = 'M17 Clash' }
+        @{ Path = '%APPDATA%\clash-verge'; Stage = 'M17 Clash' }
+        @{ Path = '%APPDATA%\Clash for Windows'; Stage = 'M17 Clash' }
+        @{ Path = '%USERPROFILE%\.config\nekoray'; Stage = 'M17 V2Ray' }
+        @{ Path = '%APPDATA%\v2rayN'; Stage = 'M17 V2Ray' }
+        @{ Path = '%LOCALAPPDATA%\v2rayN'; Stage = 'M17 V2Ray' }
+        @{ Path = '%APPDATA%\NordVPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%LOCALAPPDATA%\NordVPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%APPDATA%\ExpressVPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%LOCALAPPDATA%\ExpressVPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%APPDATA%\Atlas VPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%LOCALAPPDATA%\Atlas VPN'; Stage = 'M17 Commercial' }
+        @{ Path = '%LOCALAPPDATA%\Tailscale'; Stage = 'M17 Tailscale' }
+        @{ Path = '%APPDATA%\Tailscale'; Stage = 'M17 Tailscale' }
+        @{ Path = '%ProgramData%\Tailscale'; Stage = 'M17 Tailscale' }
+        @{ Path = '%ProgramData%\ZeroTier\One'; Stage = 'M17 ZeroTier' }
+        @{ Path = '%LOCALAPPDATA%\ZeroTier'; Stage = 'M17 ZeroTier' }
+        @{ Path = '%USERPROFILE%\.config\sing-box'; Stage = 'M17 SingBox' }
+        @{ Path = '%APPDATA%\sing-box'; Stage = 'M17 SingBox' }
+    )
+    'M18' = @(
+        @{ Path = '%USERPROFILE%\.git-credentials'; Stage = 'M18 Git' }
+        @{ Path = '%USERPROFILE%\.gitconfig'; Stage = 'M18 Git' }
+        @{ Path = '%USERPROFILE%\.config\git\credentials'; Stage = 'M18 Git' }
+        @{ Path = '%LOCALAPPDATA%\GitCredentials'; Stage = 'M18 Git' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Git-Credential-Manager'; Stage = 'M18 Git' }
+        @{ Path = '%APPDATA%\Git-Credential-Manager-for-Windows'; Stage = 'M18 Git' }
+        @{ Path = '%LOCALAPPDATA%\Git-Credential-Manager'; Stage = 'M18 Git' }
+        @{ Path = '%LOCALAPPDATA%\Programs\GitCredentialManager'; Stage = 'M18 Git' }
+        @{ Path = '%APPDATA%\Subversion\auth'; Stage = 'M18 SVN' }
+        @{ Path = '%USERPROFILE%\.hgrc'; Stage = 'M18 Hg' }
+        @{ Path = '%USERPROFILE%\Mercurial.ini'; Stage = 'M18 Hg' }
+    )
+    'M19' = @(
+        @{ Path = '%APPDATA%\Code\User\settings.json'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\User\keybindings.json'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\User\globalStorage'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\User\workspaceStorage'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\CachedData'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\CachedExtensions'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\logs'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code\storage'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Code - Insiders\User'; Stage = 'M19 VSCode' }
+        @{ Path = '%APPDATA%\Cursor\User\globalStorage'; Stage = 'M19 Cursor' }
+        @{ Path = '%APPDATA%\Cursor\User\workspaceStorage'; Stage = 'M19 Cursor' }
+        @{ Path = '%APPDATA%\Cursor\storage'; Stage = 'M19 Cursor' }
+        @{ Kind = 'dynamic'; Path = '%APPDATA%\JetBrains\*\options\*.xml'; Stage = 'M19 JetBrains'; Detail = '只读枚举 other/security/github/gist/proxy.settings 配置' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\VisualStudio'; Stage = 'M19 VSPro' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\VSCommon'; Stage = 'M19 VSPro' }
+        @{ Path = '%APPDATA%\Microsoft\VisualStudio\OnlineSettingsCache'; Stage = 'M19 VSPro' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\IdentityService'; Stage = 'M19 VSPro' }
+        @{ Path = '%USERPROFILE%\.aws\credentials'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.aws\config'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.azure\accessTokens.json'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.azure\azureProfile.json'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.azure\msal_token_cache.json'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.azure\msal_http_cache.json'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.config\gcloud\credentials.db'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.config\gcloud\legacy_credentials'; Stage = 'M19 Cloud' }
+        @{ Path = '%APPDATA%\gcloud\credentials.db'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.kube\config'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.kube\cache'; Stage = 'M19 Cloud' }
+        @{ Path = '%USERPROFILE%\.npmrc'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%USERPROFILE%\.yarnrc'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%USERPROFILE%\.yarnrc.yml'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%APPDATA%\npm\.npmrc'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%USERPROFILE%\.pypirc'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%APPDATA%\pip\pip.ini'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%LOCALAPPDATA%\pip\pip.conf'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%USERPROFILE%\.nuget\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%APPDATA%\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr' }
+        @{ Path = '%USERPROFILE%\.vimrc'; Stage = 'M19 Editor' }
+        @{ Path = '%USERPROFILE%\.vim'; Stage = 'M19 Editor' }
+        @{ Path = '%USERPROFILE%\.config\nvim'; Stage = 'M19 Editor' }
+        @{ Path = '%USERPROFILE%\.emacs'; Stage = 'M19 Editor' }
+        @{ Path = '%USERPROFILE%\.emacs.d'; Stage = 'M19 Editor' }
+        @{ Path = '%APPDATA%\Sublime Text'; Stage = 'M19 Editor' }
+        @{ Path = '%APPDATA%\Sublime Text 3'; Stage = 'M19 Editor' }
+        @{ Path = '%USERPROFILE%\.docker'; Stage = 'M19 VM' }
+        @{ Path = '%USERPROFILE%\.config\containers'; Stage = 'M19 VM' }
+        @{ Path = '%USERPROFILE%\.minikube'; Stage = 'M19 VM' }
+        @{ Path = '%USERPROFILE%\.VirtualBox'; Stage = 'M19 VM' }
+        @{ Path = '%APPDATA%\VMware'; Stage = 'M19 VM' }
+        @{ Path = '%USERPROFILE%\.android'; Stage = 'M19 Android' }
+        @{ Path = '%USERPROFILE%\.gradle\gradle.properties'; Stage = 'M19 Android' }
+        @{ Path = '%USERPROFILE%\.m2\settings.xml'; Stage = 'M19 Maven' }
+        @{ Path = '%USERPROFILE%\.java\.userPrefs'; Stage = 'M19 Maven' }
+        @{ Path = '%USERPROFILE%\.cargo\credentials'; Stage = 'M19 Cargo' }
+        @{ Path = '%USERPROFILE%\.cargo\credentials.toml'; Stage = 'M19 Cargo' }
+        @{ Path = '%APPDATA%\helm\repositories.yaml'; Stage = 'M19 Helm' }
+        @{ Path = '%APPDATA%\helm\registry.json'; Stage = 'M19 Helm' }
+        @{ Path = '%USERPROFILE%\.terraform.d\credentials.tfrc.json'; Stage = 'M19 Terraform' }
+        @{ Path = '%USERPROFILE%\.terraform.d\terraform.rc'; Stage = 'M19 Terraform' }
+        @{ Path = '%USERPROFILE%\.vagrant.d'; Stage = 'M19 Vagrant' }
+        @{ Path = '%USERPROFILE%\.condarc'; Stage = 'M19 Conda' }
+        @{ Path = '%USERPROFILE%\.continuum'; Stage = 'M19 Conda' }
+        @{ Path = '%USERPROFILE%\.jupyter\jupyter_notebook_config.json'; Stage = 'M19 Conda' }
+        @{ Path = '%USERPROFILE%\.jupyter\jupyter_lab_config.py'; Stage = 'M19 Conda' }
+        @{ Path = '%USERPROFILE%\.jupyter\nbconfig'; Stage = 'M19 Conda' }
+        @{ Path = '%USERPROFILE%\.config\go\telemetry'; Stage = 'M19 Go' }
+        @{ Path = '%APPDATA%\go-env'; Stage = 'M19 Go' }
+        @{ Path = '%APPDATA%\Postman'; Stage = 'M19 Postman' }
+        @{ Path = '%LOCALAPPDATA%\Postman'; Stage = 'M19 Postman' }
+        @{ Path = '%APPDATA%\Insomnia'; Stage = 'M19 Insomnia' }
+        @{ Path = '%LOCALAPPDATA%\Insomnia'; Stage = 'M19 Insomnia' }
+        @{ Path = '%USERPROFILE%\.cache\huggingface\token'; Stage = 'M19 AI' }
+        @{ Path = '%USERPROFILE%\.openai'; Stage = 'M19 AI' }
+    )
+    'M20' = @(
+        @{ Path = '%USERPROFILE%\OneDrive'; Stage = 'M20.1 OneDrive' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\OneDrive\settings'; Stage = 'M20.1 OneDrive' }
+        @{ Path = '%APPDATA%\Microsoft\OneDrive'; Stage = 'M20.1 OneDrive' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Common\Identity'; Stage = 'M20.2 Office' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Common\Identity'; Stage = 'M20.2 Office' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\16.0\Licensing'; Stage = 'M20.2 Office' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\15.0\Licensing'; Stage = 'M20.2 Office' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AAD.BrokerPlugin*'; Stage = 'M20.3 AAD' }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AccountsControl*'; Stage = 'M20.3 AAD' }
+        @{ Kind = 'command'; Path = '当前用户 Appx（预配应用重置）'; Action = 'ResetAppx'; Stage = 'M20.4 Appx'; Detail = '先保存清单再重注册；排除 Edge Stable；禁止 -AllUsers' }
+        @{ Kind = 'service'; Path = 'TokenBroker'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
+        @{ Kind = 'service'; Path = 'wlidsvc'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityStore'; Stage = 'M20.5 Reg' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage'; Stage = 'M20.5 Reg' }
+        @{ Kind = 'registry'; Path = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg'; Detail = '需 -AllUsers' }
+        @{ Kind = 'dynamic'; Path = 'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'; Action = 'DeleteRegistryKey'; Stage = 'M20.5 HKU'; Detail = '只读枚举已加载的其他用户配置单元' }
+        @{ Kind = 'command'; Path = '凭据管理器条目（Target 脱敏）'; Action = 'DeleteCredential'; Stage = 'M20.6 Cred' }
+        @{ Kind = 'command'; Path = 'PasswordVault 凭据'; Action = 'ClearPasswordVault'; Stage = 'M20.6 Cred' }
+        @{ Kind = 'dynamic'; Path = '%APPDATA%\Microsoft\Protect\{SID}'; Stage = 'M20.7 DPAPI'; Detail = '仅当前用户 SID 的 DPAPI 主密钥' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam' }
+        @{ Path = '%APPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam' }
+        @{ Path = '%LOCALAPPDATA%\Low\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\WinBio'; Stage = 'M20.7 WinHello' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\AccountPictures'; Stage = 'M20.7 WinHello' }
+        @{ Kind = 'service'; Path = 'NgcSvc'; Action = 'StopService'; Stage = 'M20.7 NGC'; Detail = '停止后按原状态恢复' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Ngc'; Stage = 'M20.7 NGC' }
+        @{ Kind = 'command'; Path = '系统事件日志（Application/Security/System 等）'; Action = 'ClearEventLog'; Stage = 'M20.8' }
+    )
+    'M21' = @(
+        @{ Kind = 'wsl'; Path = 'WSL 发行版'; Action = 'DeleteWslPath'; Stage = 'M21 WSL' }
+    )
+}
+
+# 展开计划占位符（纯函数）：自己处理 %VAR%（含 ProgramFiles(x86) 这类带括号的变量名）
+function Expand-WipePlanPath {
+    param(
+        [string]$Path,
+        [string]$CurrentUserSid = $script:CurrentUserSid
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($match)
+        $name = $match.Groups[1].Value
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value) { return $match.Value }
+        return $value
+    }
+    $expanded = [regex]::Replace($Path, '%([^%]+)%', $evaluator)
+    if ($CurrentUserSid) { $expanded = $expanded.Replace('{SID}', $CurrentUserSid) }
+    return $expanded
+}
+
+# 字节数格式化（纯函数）
+function Format-WipePlanSize {
+    param([long]$Bytes)
+    if ($Bytes -lt 0) { $Bytes = 0 }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 1024) { return ("{0} B" -f $Bytes) }
+    if ($Bytes -lt 1048576) { return ([string]::Format($culture, '{0:0.0} KB', ($Bytes / 1024.0))) }
+    if ($Bytes -lt 1073741824) { return ([string]::Format($culture, '{0:0.0} MB', ($Bytes / 1048576.0))) }
+    return ([string]::Format($culture, '{0:0.0} GB', ($Bytes / 1073741824.0)))
+}
+
+# 状态 → 控制台标记（纯函数）
+function Get-WipePlanStatusMarker {
+    param([string]$Status)
+    switch ($Status) {
+        'scope-excluded' { return '[SCOPE]' }
+        'protect' { return '[PROTECT]' }
+        'requires-admin' { return '[ADMIN]' }
+        'missing' { return '[MISSING]' }
+        'error' { return '[ERROR]' }
+        default { return '[PLAN]' }
+    }
+}
+
+function New-WipePlanDescriptor {
+    param(
+        [string]$Module,
+        [string]$Stage,
+        [string]$Path,
+        [string]$Action,
+        [string]$Kind,
+        [string]$Detail = ''
+    )
+    return [pscustomobject]@{
+        Module = $Module
+        Stage  = $Stage
+        Path   = $Path
+        Action = $Action
+        Kind   = $Kind
+        Detail = $Detail
+    }
+}
+
+# 把目录条目展开成目标描述（只读）
+function Get-WipePlanEntryTargets {
+    param(
+        [object]$Module,
+        [hashtable]$Entry,
+        [int]$Limit = 50,
+        [switch]$FullPreview
+    )
+    $moduleId = [string]$Module.Id
+    $kind = if ($Entry.Kind) { [string]$Entry.Kind } else { 'path' }
+    if ($Entry.Action) { $action = [string]$Entry.Action }
+    elseif ($kind -eq 'registry') { $action = 'DeleteRegistryKey' }
+    elseif ($kind -eq 'service') { $action = 'StopService' }
+    else { $action = 'DeletePath' }
+    $stage = [string]$Entry.Stage
+    $detail = if ($Entry.Detail) { [string]$Entry.Detail } else { '' }
+    $path = Expand-WipePlanPath -Path ([string]$Entry.Path)
+    $items = @()
+    $total = 0
+    switch ($kind) {
+        'path' {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail $detail)
+            $total = 1
+        }
+        'registry' {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'registry' -Detail $detail)
+            $total = 1
+        }
+        'service' {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'service' -Detail $detail)
+            $total = 1
+        }
+        'command' {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail)
+            $total = 1
+        }
+        'dynamic' {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' -Detail $detail)
+            $total = 1
+        }
+        'wildcard' {
+            $wildcardMatches = @()
+            $lookupError = $null
+            try {
+                $wildcardMatches = @(Get-Item -Path $path -Force -ErrorAction Stop | Where-Object { $_ })
+            } catch {
+                $lookupError = $_.Exception.Message
+            }
+            if ($wildcardMatches.Count -eq 0) {
+                $missingDetail = if ($lookupError -and $lookupError -notmatch '(?i)(does not exist|cannot find|找不到|不存在)') {
+                    "通配符枚举失败: $lookupError"
+                } else {
+                    '无匹配项'
+                }
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'wildcard' -Detail $missingDetail)
+                $total = 1
+            } else {
+                $total = $wildcardMatches.Count
+                $take = if ($FullPreview) { $wildcardMatches } else { @($wildcardMatches | Select-Object -First $Limit) }
+                foreach ($match in $take) {
+                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action $action -Kind 'path' -Detail $detail
+                }
+            }
+        }
+        'children' {
+            $children = @()
+            $enumError = $null
+            try {
+                $children = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue)
+            } catch {
+                $enumError = $_.Exception.Message
+            }
+            if ($enumError) {
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail "目录枚举失败: $enumError")
+                $total = 1
+            } elseif ($children.Count -eq 0) {
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail '目录不存在或为空')
+                $total = 1
+            } else {
+                $total = $children.Count
+                $take = if ($FullPreview) { $children } else { @($children | Select-Object -First $Limit) }
+                foreach ($child in $take) {
+                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$child.FullName) -Action $action -Kind 'path' -Detail $detail
+                }
+            }
+        }
+        'wsl' {
+            $distros = @()
+            try {
+                $lxssRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+                if (Test-Path -LiteralPath $lxssRoot) {
+                    $distros = @(Get-ChildItem -LiteralPath $lxssRoot -ErrorAction SilentlyContinue | ForEach-Object {
+                        $props = Get-ItemProperty -LiteralPath $_.PSPath -Name 'DistributionName' -ErrorAction SilentlyContinue
+                        if ($props) { [string]$props.DistributionName }
+                    } | Where-Object { $_ })
+                }
+            } catch {
+                $distros = @()
+            }
+            $wslTargets = @(
+                '.ssh', '.aws', '.config/gcloud', '.kube', '.docker', '.git-credentials', '.netrc',
+                '.bash_history', '.zsh_history', '.python_history', '.lesshst', '.viminfo',
+                '.local/share/jupyter', '.config/gh/hosts.yml', '.cache/huggingface/token'
+            )
+            if ($distros.Count -eq 0) {
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path 'WSL 发行版' -Action 'EnumerateWSL' -Kind 'command' -Detail '注册表未枚举到发行版（只读，不调用 wsl.exe）')
+                $total = 1
+            } else {
+                $all = @()
+                foreach ($distro in $distros) {
+                    foreach ($target in $wslTargets) {
+                        $all += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:~/{1}" -f $distro, $target) -Action 'DeleteWslPath' -Kind 'command' -Detail ''
+                    }
+                    $all += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:git-config" -f $distro) -Action 'ClearWslGitConfig' -Kind 'command' -Detail '清理 credential.helper / user.email / user.name'
+                }
+                $total = $all.Count
+                $items = if ($FullPreview) { $all } else { @($all | Select-Object -First $Limit) }
+            }
+        }
+        default {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail)
+            $total = 1
+        }
+    }
+    return [pscustomobject]@{ Items = @($items); Total = [int]$total }
+}
+
+# 读取目录顶层条目（只读）：名称、类型、大小 / 子目录条目数
+function Get-WipePlanChildEntries {
+    param(
+        [string]$Path,
+        [int]$Limit = 50,
+        [switch]$FullPreview
+    )
+    $result = @()
+    $omitted = 0
+    $enumError = $null
+    try {
+        $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    } catch {
+        return [pscustomobject]@{ Children = @(); Omitted = 0; Error = $_.Exception.Message }
+    }
+    $index = 0
+    foreach ($child in $children) {
+        if (-not $FullPreview -and $index -ge $Limit) { $omitted++; continue }
+        $index++
+        $entry = [pscustomobject]@{
+            Name        = [string]$child.Name
+            Path        = [string]$child.FullName
+            Type        = '文件'
+            SizeBytes   = $null
+            EntryCount  = $null
+            Link        = $false
+            Error       = $null
+        }
+        try {
+            if (Test-IsReparsePoint -Item $child) {
+                $entry.Type = '链接'
+                $entry.Link = $true
+            } elseif ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::Directory)) {
+                $entry.Type = '目录'
+                $entry.EntryCount = @(Get-ChildItem -LiteralPath $child.FullName -Force -ErrorAction SilentlyContinue).Count
+            } else {
+                $entry.SizeBytes = [long]$child.Length
+            }
+        } catch {
+            $entry.Error = $_.Exception.Message
+        }
+        $result += $entry
+    }
+    return [pscustomobject]@{ Children = @($result); Omitted = [int]$omitted; Error = $enumError }
+}
+
+# 单个目标的只读探测（不删除/不写入/不停服务）
+function Get-WipePlanItem {
+    param(
+        [object]$Descriptor,
+        [switch]$ExpandChildren,
+        [int]$ChildLimit = 50,
+        [switch]$FullPreview
+    )
+    $item = [pscustomobject]@{
+        Module           = [string]$Descriptor.Module
+        Stage            = [string]$Descriptor.Stage
+        Path             = [string]$Descriptor.Path
+        Action           = [string]$Descriptor.Action
+        Kind             = [string]$Descriptor.Kind
+        Type             = '命令'
+        Status           = 'would-delete'
+        Marker           = '[PLAN]'
+        Detail           = [string]$Descriptor.Detail
+        SizeBytes        = $null
+        EntryCount       = $null
+        Children         = @()
+        OmittedChildren  = 0
+    }
+    try {
+        switch ($item.Kind) {
+            'registry' {
+                $item.Type = '注册表'
+                $verdict = Test-RegistryPathAllowed -Path $item.Path -AllUsers:$script:Options.AllUsers -CurrentUserSid $script:CurrentUserSid
+                if (-not $verdict.Allowed) {
+                    if ([string]$verdict.Reason -like 'Scope:*') {
+                        $item.Status = 'scope-excluded'
+                        $item.Marker = '[SCOPE]'
+                    } else {
+                        $item.Status = 'error'
+                        $item.Marker = '[ERROR]'
+                    }
+                    $item.Detail = [string]$verdict.Message
+                    break
+                }
+                $item.Path = [string]$verdict.FullPath
+                $exists = $false
+                try { $exists = Test-Path -LiteralPath $item.Path } catch { $exists = $false }
+                if (-not $exists) {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                    $item.Detail = '注册表键不存在'
+                    break
+                }
+                if (-not $script:IsAdministrator -and $item.Path -match '(?i)(HKEY_USERS|^HKU[:\\])') {
+                    $item.Status = 'requires-admin'
+                    $item.Marker = '[ADMIN]'
+                    $item.Detail = '写入其他用户注册表需要管理员权限'
+                }
+            }
+            'service' {
+                $item.Type = '服务'
+                $service = $null
+                try { $service = Get-Service -Name $item.Path -ErrorAction Stop } catch { $service = $null }
+                if (-not $service) {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                    $item.Detail = '服务不存在'
+                    break
+                }
+                if (-not $script:IsAdministrator) {
+                    $item.Status = 'requires-admin'
+                    $item.Marker = '[ADMIN]'
+                    $item.Detail = '停止服务需要管理员权限'
+                } elseif (-not $item.Detail) {
+                    $item.Detail = '停止后按原状态恢复'
+                }
+            }
+            'command' {
+                $item.Type = '命令'
+                if ($item.Action -eq 'ClearEventLog' -and -not $script:IsAdministrator) {
+                    $item.Status = 'requires-admin'
+                    $item.Marker = '[ADMIN]'
+                    $item.Detail = '清空事件日志需要管理员权限'
+                }
+            }
+            'dynamic' {
+                $item.Type = '动态'
+                if (-not $item.Detail) { $item.Detail = '按实际磁盘 / 系统状态只读枚举' }
+            }
+            'wildcard' {
+                $item.Type = '动态'
+                if ([string]$item.Detail -like '通配符枚举失败*') {
+                    $item.Status = 'error'
+                    $item.Marker = '[ERROR]'
+                } else {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                    if (-not $item.Detail) { $item.Detail = '无匹配项' }
+                }
+            }
+            default {
+                $full = Get-NormalizedTargetPath -Path $item.Path
+                if (-not $full) {
+                    $item.Type = '路径'
+                    $item.Status = 'error'
+                    $item.Marker = '[ERROR]'
+                    $item.Detail = '路径不是合法的绝对路径'
+                    break
+                }
+                $verdict = Test-TargetPathAllowed -Path $full -AllowedRoots $script:AllowedPathRoots -MachineRoots $script:DisabledMachineRoots
+                if (-not $verdict.Allowed) {
+                    $item.Type = '路径'
+                    if ([string]$verdict.Reason -like 'Scope:*') {
+                        $item.Status = 'scope-excluded'
+                        $item.Marker = '[SCOPE]'
+                    } else {
+                        $item.Status = 'error'
+                        $item.Marker = '[ERROR]'
+                    }
+                    $item.Detail = [string]$verdict.Message
+                    break
+                }
+                $full = [string]$verdict.FullPath
+                $item.Path = $full
+                if (Test-ProtectedWipeArtifact -Path $full) {
+                    $item.Type = '路径'
+                    $item.Status = 'protect'
+                    $item.Marker = '[PROTECT]'
+                    $item.Detail = '当前日志 / 报告所在路径，不参与删除'
+                    break
+                }
+                $fsItem = $null
+                try { $fsItem = Get-Item -LiteralPath $full -Force -ErrorAction Stop } catch { $fsItem = $null }
+                if (-not $fsItem) {
+                    $exists = $false
+                    try { $exists = Test-Path -LiteralPath $full } catch { $exists = $false }
+                    $item.Type = '路径'
+                    if (-not $exists) {
+                        $item.Status = 'missing'
+                        $item.Marker = '[MISSING]'
+                        $item.Detail = '路径不存在'
+                    } else {
+                        $item.Status = 'error'
+                        $item.Marker = '[ERROR]'
+                        $item.Detail = '路径存在但无法读取属性'
+                    }
+                    break
+                }
+                $isLink = $false
+                try { $isLink = Test-IsReparsePoint -Item $fsItem } catch { $isLink = $false }
+                if ($isLink) {
+                    $item.Type = '链接'
+                    $item.Marker = '[LINK]'
+                    $item.Status = 'would-delete'
+                    $item.Detail = '只删除链接本身，不跟随链接目标'
+                    break
+                }
+                $isDirectory = [bool]$fsItem.PSIsContainer
+                if (-not $isDirectory -and ($fsItem.Attributes -band [IO.FileAttributes]::Directory)) { $isDirectory = $true }
+                if ($isDirectory) {
+                    $item.Type = '目录'
+                    $item.EntryCount = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction SilentlyContinue).Count
+                    if ($ExpandChildren) {
+                        $listing = Get-WipePlanChildEntries -Path $full -Limit $ChildLimit -FullPreview:$FullPreview
+                        $item.Children = @($listing.Children)
+                        $item.OmittedChildren = [int]$listing.Omitted
+                    }
+                } else {
+                    $item.Type = '文件'
+                    if ($null -ne $fsItem.Length) { $item.SizeBytes = [long]$fsItem.Length }
+                }
+                if (-not $script:IsAdministrator -and $full -match '(?i)\\\$Recycle\.Bin\\' -and
+                    $script:CurrentUserSid -and ($full -notmatch [regex]::Escape($script:CurrentUserSid))) {
+                    $item.Status = 'requires-admin'
+                    $item.Marker = '[ADMIN]'
+                }
+            }
+        }
+    } catch {
+        $item.Status = 'error'
+        $item.Marker = '[ERROR]'
+        if (-not $item.Type) { $item.Type = '路径' }
+        $item.Detail = "枚举失败: $($_.Exception.Message)"
+    }
+    return $item
+}
+
+# 构建完整计划（纯只读）：按模块顺序、目录顺序枚举，不改变实际删除路径或顺序
+function Get-WipePlan {
+    param(
+        [object[]]$Modules = @(),
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview
+    )
+    if ($PreviewLimit -lt 1) { $PreviewLimit = 1 }
+    $expandModules = @('M07', 'M19')
+    $moduleRows = @()
+    $allItems = @()
+    foreach ($module in @($Modules)) {
+        if (-not $module) { continue }
+        $moduleId = [string]$module.Id
+        $entries = @()
+        if ($script:WipePlanCatalog.Contains($moduleId)) { $entries = @($script:WipePlanCatalog[$moduleId]) }
+        $total = 0
+        $items = @()
+        foreach ($entry in $entries) {
+            $expanded = Get-WipePlanEntryTargets -Module $module -Entry $entry -Limit $PreviewLimit -FullPreview:$FullPreview
+            $total += [int]$expanded.Total
+            foreach ($descriptor in @($expanded.Items)) {
+                if (-not $FullPreview -and $items.Count -ge $PreviewLimit) { break }
+                $items += Get-WipePlanItem -Descriptor $descriptor `
+                    -ExpandChildren:($expandModules -contains $moduleId) -ChildLimit $PreviewLimit -FullPreview:$FullPreview
+            }
+        }
+        $row = [pscustomobject]@{
+            Id      = $moduleId
+            Name    = [string]$module.Name
+            Total   = [int]$total
+            Omitted = [int][math]::Max(0, $total - $items.Count)
+            Items   = @($items)
+            Counts  = (Get-WipePlanSummary -Items $items)
+        }
+        $moduleRows += $row
+        $allItems += @($items)
+    }
+    return [pscustomobject]@{
+        Modules = @($moduleRows)
+        Items   = @($allItems)
+        Total   = [int](($moduleRows | Measure-Object -Property Total -Sum).Sum)
+        Counts  = (Get-WipePlanSummary -Items $allItems)
+    }
+}
+
+# 计划统计（纯函数，按已展开项统计）
+function Get-WipePlanSummary {
+    param([object[]]$Items = @())
+    $summary = [pscustomobject]@{
+        Total         = 0
+        WouldDelete   = 0
+        Missing       = 0
+        Link          = 0
+        ScopeExcluded = 0
+        RequiresAdmin = 0
+        Protect       = 0
+        Error         = 0
+        Files         = 0
+        Directories   = 0
+        Links         = 0
+        Registries    = 0
+        Services      = 0
+        Commands      = 0
+        FileBytes     = [long]0
+    }
+    foreach ($item in @($Items)) {
+        if (-not $item) { continue }
+        $summary.Total++
+        switch ([string]$item.Status) {
+            'missing' { $summary.Missing++ }
+            'scope-excluded' { $summary.ScopeExcluded++ }
+            'requires-admin' { $summary.RequiresAdmin++ }
+            'protect' { $summary.Protect++ }
+            'error' { $summary.Error++ }
+            default { $summary.WouldDelete++ }
+        }
+        if ($item.Marker -eq '[LINK]') { $summary.Link++ }
+        switch ([string]$item.Type) {
+            '目录' { $summary.Directories++ }
+            '文件' {
+                $summary.Files++
+                if ($null -ne $item.SizeBytes) { $summary.FileBytes += [long]$item.SizeBytes }
+            }
+            '链接' { $summary.Links++ }
+            '注册表' { $summary.Registries++ }
+            '服务' { $summary.Services++ }
+            default { $summary.Commands++ }
+        }
+    }
+    return $summary
+}
+
+# 单条目标行（纯函数）
+function Format-WipePlanTargetLine {
+    param(
+        [object]$Item,
+        [switch]$FullPreview
+    )
+    $pathText = if ($FullPreview) { [string]$Item.Path } else { Protect-WipeText -Text ([string]$Item.Path) }
+    $metaParts = @()
+    if ($Item.Marker -eq '[LINK]') {
+        $metaParts += '仅删链接本身，不跟随'
+    } elseif ([string]$Item.Type -eq '文件' -and $null -ne $Item.SizeBytes) {
+        $metaParts += (Format-WipePlanSize -Bytes ([long]$Item.SizeBytes))
+    } elseif ([string]$Item.Type -eq '目录' -and $null -ne $Item.EntryCount) {
+        $metaParts += ('顶层 {0} 项' -f $Item.EntryCount)
+    }
+    if ($Item.Detail) {
+        $detailText = if ($FullPreview) { [string]$Item.Detail } else { Protect-WipeText -Text ([string]$Item.Detail) }
+        $metaParts += $detailText
+    }
+    $meta = if ($metaParts.Count -gt 0) { '（' + ($metaParts -join '；') + '）' } else { '' }
+    return ('  {0} {1}  {2}{3}' -f $Item.Marker, $Item.Type, $pathText, $meta)
+}
+
+# 单条子项行（纯函数）：文件显示大小，子目录显示条目数，链接不展开
+function Format-WipePlanChildLine {
+    param(
+        [object]$Child,
+        [switch]$FullPreview
+    )
+    $nameText = if ($FullPreview) { [string]$Child.Name } else { Protect-WipeText -Text ([string]$Child.Name) }
+    $marker = ''
+    if ($Child.Link) { $marker = '[LINK] ' }
+    elseif ($Child.Error) { $marker = '[ERROR] ' }
+    $metaParts = @()
+    if ($Child.Link) { $metaParts += '不跟随' }
+    elseif ([string]$Child.Type -eq '文件' -and $null -ne $Child.SizeBytes) { $metaParts += (Format-WipePlanSize -Bytes ([long]$Child.SizeBytes)) }
+    elseif ([string]$Child.Type -eq '目录' -and $null -ne $Child.EntryCount) { $metaParts += ('{0} 项' -f $Child.EntryCount) }
+    if ($Child.Error) { $metaParts += (Protect-WipeText -Text ([string]$Child.Error)) }
+    $meta = if ($metaParts.Count -gt 0) { '（' + ($metaParts -join '；') + '）' } else { '' }
+    return ('{0}{1}  {2}{3}' -f $marker, $Child.Type, $nameText, $meta)
+}
+
+# 渲染确认页（纯函数，便于测试；不写日志、不删除）
+function Format-WipePlanPreview {
+    param(
+        [object]$Plan,
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
+        [switch]$Compact
+    )
+    if (-not $Plan) { return @() }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $counts = $Plan.Counts
+    $lines.Add('')
+    $lines.Add('========== 确认页：本次将处理的内容（按模块）==========')
+    $lines.Add(('  合计 {0} 项：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
+        $Plan.Total, $counts.Directories, $counts.Files, $counts.Links, $counts.Registries, $counts.Services, $counts.Commands))
+    $lines.Add('  标记：[PLAN] 计划处理  [LINK] 仅删链接本身  [SCOPE] 作用域外  [PROTECT] 受保护  [ADMIN] 需管理员  [MISSING] 不存在  [ERROR] 枚举失败')
+    if ($FullPreview) {
+        $lines.Add('  ⚠️ -FullPreview：显示原始路径（含用户名 / 机器名），请勿外发或截图分享')
+    } else {
+        $lines.Add('  路径按日志口径脱敏（%USERPROFILE% / <USER> / <SID> / <HOST>）；需要原始路径请加 -FullPreview')
+    }
+    foreach ($module in @($Plan.Modules)) {
+        $lines.Add('')
+        $moduleCounts = $module.Counts
+        $omittedText = if ($module.Omitted -gt 0) { ('，其余 {0} 项未展开' -f $module.Omitted) } else { '' }
+        if ($Compact) {
+            $lines.Add(('[{0}] {1}：{2} 项目标{3}' -f $module.Id, $module.Name, $module.Total, $omittedText))
+            $lines.Add(('      类型：目录 {0} · 文件 {1} · 链接 {2} · 注册表 {3} · 服务 {4} · 命令/动态 {5}' -f `
+                $moduleCounts.Directories, $moduleCounts.Files, $moduleCounts.Links, $moduleCounts.Registries, $moduleCounts.Services, $moduleCounts.Commands))
+            $lines.Add(('      状态（按已展开项）：可处理 {0} · 缺失 {1} · 需管理员 {2} · 作用域外 {3} · 受保护 {4} · 失败 {5}' -f `
+                $moduleCounts.WouldDelete, $moduleCounts.Missing, $moduleCounts.RequiresAdmin, $moduleCounts.ScopeExcluded, $moduleCounts.Protect, $moduleCounts.Error))
+            continue
+        }
+        $lines.Add(('[{0}] {1}（{2} 项目标{3}）' -f $module.Id, $module.Name, $module.Total, $omittedText))
+        $budget = if ($FullPreview) { [int]::MaxValue } else { [math]::Max(1, $PreviewLimit) }
+        $used = 0
+        $printedTargets = 0
+        foreach ($item in @($module.Items)) {
+            if ($used -ge $budget) { break }
+            $lines.Add((Format-WipePlanTargetLine -Item $item -FullPreview:$FullPreview))
+            $used++
+            $printedTargets++
+            $childEntries = @($item.Children)
+            if ($childEntries.Count -gt 0) {
+                $shown = 0
+                foreach ($child in $childEntries) {
+                    if ($used -ge $budget) { break }
+                    $lines.Add('      ' + (Format-WipePlanChildLine -Child $child -FullPreview:$FullPreview))
+                    $used++
+                    $shown++
+                }
+                $hiddenChildren = ($childEntries.Count - $shown) + [int]$item.OmittedChildren
+                if ($hiddenChildren -gt 0 -and $used -lt $budget) {
+                    $lines.Add(('      … 其余 {0} 项，使用 -FullPreview 查看' -f $hiddenChildren))
+                }
+            }
+        }
+        $remainingTargets = [int][math]::Max(0, [int]$module.Total - $printedTargets)
+        if ($remainingTargets -gt 0) {
+            $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看' -f $remainingTargets))
+        }
+    }
+    $lines.Add('')
+    $lines.Add(('  预览统计（按已展开项）：可处理 {0} · 缺失 {1} · 需管理员 {2} · 作用域外 {3} · 受保护 {4} · 失败 {5}' -f `
+        $counts.WouldDelete, $counts.Missing, $counts.RequiresAdmin, $counts.ScopeExcluded, $counts.Protect, $counts.Error))
+    $lines.Add(('  文件合计 {0}（不含未展开项）' -f (Format-WipePlanSize -Bytes $counts.FileBytes)))
+    return @($lines)
+}
+
+# 打印确认页并返回计划对象（只读；可被 Invoke-WipeMain 与测试调用）
+function Show-WipeConfirmationPreview {
+    [CmdletBinding()]
+    param(
+        [object[]]$Modules = @(),
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
+        [switch]$Compact
+    )
+    $plan = Get-WipePlan -Modules $Modules -PreviewLimit $PreviewLimit -FullPreview:$FullPreview
+    $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -Compact:$Compact
+    foreach ($line in @($lines)) { Write-Host $line }
+    return $plan
 }
 
 # ========== 辅助：日志输出 ==========
@@ -3053,6 +4112,8 @@ function Start-PersonalDataWipe {
         [switch]$NoTranscript,
         [switch]$FullReport,
         [int]$MaxReportTargets = 5000,
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
         [string]$LogPath
     )
 
@@ -3088,6 +4149,8 @@ function Invoke-WipeMain {
         [switch]$NoTranscript,
         [switch]$FullReport,
         [int]$MaxReportTargets = 5000,
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
         [string]$LogPath
     )
 
@@ -3102,6 +4165,10 @@ function Invoke-WipeMain {
     }
     if ($MaxReportTargets -lt 1) {
         Write-Host "[ERROR] -MaxReportTargets 必须是 >= 1 的整数" -ForegroundColor Red
+        return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+    if ($PreviewLimit -lt 1) {
+        Write-Host "[ERROR] -PreviewLimit 必须是 >= 1 的整数（确认页每个模块最多打印的行数）" -ForegroundColor Red
         return (Get-WipeExitCode -PrerequisiteFailed)
     }
     if ($Transcript -and $NoTranscript) {
@@ -3139,6 +4206,7 @@ function Invoke-WipeMain {
         -IncludeVss:$IncludeVss -NonInteractive:$NonInteractive -Yes:$Yes `
         -DryRun:$DryRun -Transcript:$Transcript -NoTranscript:$NoTranscript `
         -FullReport:$FullReport -MaxReportTargets $MaxReportTargets -ReportPath $ReportPath `
+        -PreviewLimit $PreviewLimit -FullPreview:$FullPreview `
         -TestModeEnabled:$resolution.Enabled
     Initialize-WipeState -Options $options -TestModeEnabled $resolution.Enabled
     $script:TestModeExplicit = $testModeExplicit
@@ -3286,6 +4354,20 @@ function Invoke-WipeMain {
         Write-Host "📌 执行时会显示实时进度：[当前步/总步数] Mxx - 模块名 (XX%)" -ForegroundColor Cyan
         Write-Host "📌 每个操作显示序号：[#0001] [DEL/TEST/SKIP/REJECT/SCOPE] 路径" -ForegroundColor Cyan
         Write-Host ""
+
+        # ---------- 确认页：逐项列出将被删除的内容（只读；不删除/不写注册表/不停服务） ----------
+        # 交互式默认展开；-Yes / -NonInteractive / -TestMode / -DryRun 只打印按模块汇总，
+        # 加 -FullPreview 可强制展开。预览失败只告警，绝不阻断后续流程。
+        $previewExpanded = (-not ($script:DryRun -or $script:TestMode -or $script:Options.AutoConfirm -or $script:Options.NonInteractive)) -or $script:FullPreview
+        try {
+            $previewPlan = Show-WipeConfirmationPreview -Modules $selectedModules -PreviewLimit $script:PreviewLimit `
+                -FullPreview:$script:FullPreview -Compact:(-not $previewExpanded)
+            if ($script:DryRun) {
+                Write-Host "  以上为静态计划；DryRun 随后仍会只读枚举并输出实际目标汇总" -ForegroundColor DarkGray
+            }
+        } catch {
+            Write-Log "[WARN] 确认页预览生成失败（继续执行，不影响清理逻辑）: $($_.Exception.Message)" -Level "Warning"
+        }
 
         # ---------- 确认 ----------
         if ($script:DryRun) {

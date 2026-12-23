@@ -5,8 +5,8 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.2.0
-- **发布日期**: 2026-12-18
+- **版本**: v2.3.0
+- **发布日期**: 2026-12-23
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
 
@@ -17,6 +17,7 @@
 - [安全声明（务必先读）](#安全声明务必先读)
 - [默认作用域与危险开关](#默认作用域与危险开关)
 - [参数说明](#参数说明)
+- [确认页预览](#确认页预览v230)
 - [DryRun 计划模式](#dryrun-计划模式)
 - [模块选择与排除](#模块选择与排除)
 - [21 个清理模块](#21-个清理模块)
@@ -26,6 +27,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.3.0 修复摘要](#230-修复摘要)
 - [2.2.0 修复摘要](#220-修复摘要)
 - [2.1.1 修复摘要](#211-修复摘要)
 - [从 1.x / 6.0 / 2.0 升级到 2.1.0](#从-1x--60--20-升级到-210)
@@ -91,6 +93,7 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
                        [-NonInteractive] [-Yes] [-TestMode]
                        [-DryRun] [-ReportPath <path>] [-FullReport]
                        [-MaxReportTargets <n>]
+                       [-PreviewLimit <n>] [-FullPreview]
                        [-Modules <id|name,...>] [-Exclude <id|name,...>]
                        [-Transcript] [-NoTranscript] [-LogPath <path>]
 ```
@@ -110,6 +113,8 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | `-ReportPath` | 仅与 `-DryRun` 配合：按扩展名导出 JSON（`.json`）或文本（其他）计划报告；默认脱敏 |
 | `-FullReport` | 仅与 `-DryRun` 配合：报告中保留原始路径（用户名/机器名），首行提示含个人数据 |
 | `-MaxReportTargets` | 仅与 `-DryRun` 配合：逐目标明细上限（默认 5000）；超出时报告标记 `Truncated/Omitted` |
+| `-PreviewLimit` | 确认页每个模块最多打印的条目行数（目标 + 展开的子项），默认 `50`；超出打印「其余 N 项，使用 -FullPreview 查看」 |
+| `-FullPreview` | 确认页不限条数，并显示**原始路径**（含用户名/机器名）；默认预览按日志口径脱敏 |
 | `-Modules` | 只执行指定模块，按 ID 或完整名称匹配，逗号分隔或重复传参 |
 | `-Exclude` | 排除指定模块，按 ID 或完整名称匹配；排除优先于选择 |
 | `-Transcript` | 显式开启 `Start-Transcript`；正常结束后会对 transcript 再做一次脱敏 |
@@ -133,6 +138,56 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 
 ---
 
+## 确认页预览（v2.3.0）
+
+从 v2.3.0 起，脚本在询问 Y/N **之前**先打印「确认页」，按模块逐项列出本次将处理的内容。确认页来自统一的只读计划枚举（`Get-WipePlan`），与 `-DryRun` 共用同一份目标目录，**不改变实际删除路径、顺序或整目录粒度**。
+
+```powershell
+.\PersonalDataWipe.ps1                 # 交互式：完整预览 → 询问 Y/N
+.\PersonalDataWipe.ps1 -Yes            # 不询问，只打印按模块汇总
+.\PersonalDataWipe.ps1 -FullPreview    # 不限条数，并显示原始路径
+.\PersonalDataWipe.ps1 -PreviewLimit 20
+.\PersonalDataWipe.ps1 -DryRun         # 复用同一计划，零副作用
+```
+
+示意（默认脱敏，实际输出更长）：
+
+```
+========== 确认页：本次将处理的内容（按模块）==========
+  合计 45 项：目录 6 · 文件 32 · 链接 1 · 注册表 5 · 服务 1 · 命令/动态 0
+  标记：[PLAN] 计划处理  [LINK] 仅删链接本身  [SCOPE] 作用域外  [PROTECT] 受保护  [ADMIN] 需管理员  [MISSING] 不存在  [ERROR] 枚举失败
+  路径按日志口径脱敏（%USERPROFILE% / <USER> / <SID> / <HOST>）；需要原始路径请加 -FullPreview
+
+[M07] 浏览器数据（Edge/Chrome/Firefox 含密码）（12 项目标）
+  [PLAN] 目录  %USERPROFILE%\AppData\Local\Microsoft\Edge\User Data（顶层 42 项）
+      目录  Default（318 项）
+      文件  Local State（512.0 KB）
+      [LINK] 链接  Cache（不跟随）
+      … 其余 39 项，使用 -FullPreview 查看
+  [PLAN] 目录  %USERPROFILE%\AppData\Local\Google\Chrome\User Data（顶层 38 项）
+  其余 3 项，使用 -FullPreview 查看
+
+[M15] 远程连接（SSH/PuTTY/WinSCP/TeamViewer/FileZilla）（31 项目标）
+  [PLAN] 文件  %USERPROFILE%\.ssh\id_rsa（1.6 KB）
+  [PLAN] 文件  %USERPROFILE%\.ssh\known_hosts（2.0 KB）
+  [PLAN] 目录  %USERPROFILE%\.ssh\config（4 项）
+
+  预览统计（按已展开项）：可处理 38 · 缺失 5 · 需管理员 1 · 作用域外 1 · 受保护 0 · 失败 0
+  文件合计 12.4 MB（不含未展开项）
+```
+
+规则：
+
+- **M07 / M15 / M19 展开顶层内容**：浏览器 `User Data`、`~/.ssh`、开发工具整目录目标都会逐项列出文件名/子目录名、类型与大小（子目录给出条目数），不再只显示一个目录名。这**只是显示**，删除仍是原来的整目录粒度。
+- **链接不跟随**：链接（junction / 符号链接）只显示链接本身并标记 `[LINK]`，不会枚举或显示链接目标中的文件。
+- **条数控制**：`-PreviewLimit`（默认 `50`）限制每个模块最多打印的条目行数（目标 + 展开的子项）；超出时打印「其余 N 项，使用 -FullPreview 查看」。`-FullPreview` 不限条数。
+- **脱敏边界**：默认控制台路径与日志同一口径（用户名 / SID / 用户目录 / 机器名 → `<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），可直接截图求助；只有 `-FullPreview` 才显示原始路径，此时请勿外发。
+- **交互差异**：交互式确认默认展开完整预览再询问 Y/N；`-Yes` / `-NonInteractive` / `-TestMode` / `-DryRun` 不询问，只打印按模块汇总（加 `-FullPreview` 可展开）。
+- **零副作用**：预览阶段只做只读探测（`Test-Path` / `Get-Item` / `Get-ChildItem` / `Get-Service` / `Get-ItemProperty`），不删除、不改注册表、不停服务、不杀进程；`-DryRun` 复用同一计划且保持零副作用。
+- **枚举失败不中断**：单个目标枚举失败显示 `[ERROR]` 并计入预览统计，其余模块继续展示。
+
+---
+
 ## DryRun 计划模式
 
 `-DryRun` 在**不产生任何破坏性副作用**的前提下枚举当前作用域内计划处理的目标：
@@ -142,6 +197,7 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 - 输出每个目标的 `模块 / 动作 / 状态` 与按模块聚合的汇总
 - 状态固定为四种：`would-delete`、`skipped`、`requires-admin`、`scope-excluded`
 - 未提权时，服务/其他用户注册表/事件日志等目标标记为 `requires-admin`，而不是静默消失
+- 复用「确认页」的同一份计划枚举，先打印按模块汇总（`-FullPreview` 可展开），再只读枚举实际目标；两者都不产生副作用
 
 ```powershell
 .\PersonalDataWipe.ps1 -DryRun
@@ -240,9 +296,11 @@ DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现
 | 16 | M16 | 游戏与创意软件 | Unity、Steam（`config`、`loginusers.vdf`、`ssfn*`）、Epic、Battle.net/EA/Ubisoft/Riot/GOG、Adobe、Figma、Minecraft |
 | 17 | M17 | 网络隧道工具 | OpenVPN、WireGuard、Clash 系、V2Ray/Nekoray、Nord/Express/Atlas、Tailscale、ZeroTier、sing-box |
 | 18 | M18 | 版本控制凭证 | Git（`.git-credentials`、`.gitconfig`、凭证管理器注册表/目录）、SVN auth、Mercurial |
-| 19 | M19 | 开发工具 token | VSCode/Cursor、JetBrains、Visual Studio、云 CLI（AWS/Azure/GCP/K8s）、包管理器（npm/pip/NuGet）、编辑器配置、容器/VM、Android、Maven、Cargo、Helm、Terraform、Vagrant、Conda/Jupyter、Go、Postman/Insomnia、Hugging Face/OpenAI |
+| 19 | M19 | 开发工具 token | VSCode/Cursor、JetBrains、Visual Studio、云 CLI（AWS/Azure/GCP/K8s）、包管理器（npm/pip/NuGet）、编辑器配置、容器/VM、Android、Maven、Cargo、Helm、Terraform、Vagrant、Conda/Jupyter、Go、Postman/Insomnia、Hugging Face/OpenAI；确认页会展开整目录目标的顶层内容 |
 | 20 | M20 | 微软账户 + 凭据管理器 + DPAPI + 系统日志 | OneDrive、Office（含 `Licensing`，会丢失激活）、AAD Broker、**当前用户** Appx 重置（先存清单再重注册，排除 Edge Stable）、WAM 账户注册表、凭据管理器、PasswordVault、**当前用户 SID** 的 DPAPI 主密钥、Windows Hello、NGC、事件日志 |
 | 21 | M21 | WSL 发行版内个人数据 | 从注册表枚举发行版，删除 `~/.ssh`、`~/.aws`、`~/.git-credentials`、`~/.bash_history` 等 15 项目标，并清理 git 全局凭证配置 |
+
+> **删除粒度（v2.3.0 未改变）**：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录。v2.3.0 只是把「会被删掉的内容」在确认页逐项列出来（见[确认页预览](#确认页预览v230)），**不保留**书签或 SSH 私钥；需要保留请自行备份。
 
 ---
 
@@ -505,6 +563,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - 事件日志清理（M20.8）已移到所有模块、`-SecureErase`、`-IncludeVss` 之后执行；清除动作本身仍会写入 1102/104 事件
 - NgcSvc 停止前会保存原状态，删除后按原状态恢复；若原本为停止/禁用，不会被重新启动
 - 覆盖缺口（下一批）：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录；`Prefetch` / `Timeline(ActivitiesCache)` / `InputPersonalization` 尚未纳入（`C:\Windows\Prefetch` 受路径守卫限制），见 VERSION 2.2.0 记录
+- v2.3.0 补充：上述整目录目标已在确认页逐项展开（只读显示），删除粒度本身未改变
+
+---
+
+## 2.3.0 修复摘要
+
+v2.3.0（C 批）聚焦「删除前可见性」：保持现有整目录删除范围不变，只在确认环节逐项列出会被删掉的内容。
+
+1. **统一计划枚举**：新增 `Get-WipePlan`，按已解析作用域、`-Modules` / `-Exclude`、TestMode/DryRun 生成目标列表（模块 / 路径 / 动作 / 类型 / 大小 / 目录顶层条目数），确认页与 `-DryRun` 共用；Pester 一致性用例防止预览与实现漂移。
+2. **确认页**：新增 `Show-WipeConfirmationPreview`，在 Y/N 之前按模块分组打印，每个目标显示路径、类型、大小/条目数、状态标记（`[PLAN]` / `[LINK]` / `[SCOPE]` / `[PROTECT]` / `[ADMIN]` / `[MISSING]` / `[ERROR]`）。
+3. **M07 / M15 / M19 展开**：浏览器 `User Data`、`~/.ssh`、开发工具整目录目标展开顶层内容逐项列出（文件名/子目录名、类型、大小；子目录给条目数）；链接只显示链接本身并标记不跟随。
+4. **大目录控制**：新增 `-PreviewLimit`（默认 50，每个模块的打印行数上限）与 `-FullPreview`（不限条数）；超出打印「其余 N 项，使用 -FullPreview 查看」。
+5. **脱敏边界**：控制台默认与日志同一脱敏口径；只有 `-FullPreview` 显示原始路径。
+6. **交互规则**：交互式默认先显示完整预览再询问 Y/N；`-Yes` / `-NonInteractive` 不询问但仍打印按模块汇总（`-FullPreview` 可展开）；`-DryRun` 复用同一计划且保持零副作用。
+7. **安全契约**：预览阶段不删除、不改注册表、不停服务、不杀进程；单个目标枚举失败标记 `[ERROR]` 并计入统计，不中断整个预览。
+8. **未改变**：M07/M15/M19 仍是整目录删除，不新增保留书签/SSH 私钥的行为。
+
+### 升级注意（2.3.0）
+
+- 真实运行会多出一段确认页输出；这是只读展示，不改变删除范围与顺序
+- 确认页默认脱敏；需要对照真实路径时加 `-FullPreview`，并注意不要外发
+- 脚本化调用若解析控制台输出，请以 `[PLAN]` / `[MISSING]` 等标记行为准；`-Yes` 模式只输出按模块汇总
 
 ---
 
@@ -572,6 +652,7 @@ v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没�
 - **模块 golden**：真正调用 21 个 `Invoke-Mxx`，mock 文件/注册表/服务/进程/Appx/WSL，断言每个模块被执行、顺序、统计与退出码一致
 - **行为分支**：进程 kill / 等待超时 / 拒绝退出，服务停止失败与按原状态恢复，事件日志成功/失败/上限，WSL 探测/删除/复检，Appx 重置状态接线
 - `-DryRun` 目标记录、四种状态、默认脱敏、`-FullReport`、`-MaxReportTargets` 截断、JSON/文本报告
+- **确认页计划枚举**：M07/M15/M19 顶层展开（文件大小、子目录条目数）、链接不跟随、`-PreviewLimit` 截断、`-FullPreview` 不限条数与原始路径、默认脱敏、`-Yes` 汇总、DryRun 零副作用、枚举失败不中断、计划目录与模块字面量一致性
 - transcript 默认关闭、`-Transcript` 显式开启、与 `-NoTranscript`/`-DryRun` 的组合规则
 - 日志路径候选、脱敏函数与结构化摘要
 - 退出码与统计口径（Planned / Deleted / Failed / Skipped），以及 `Start-PersonalDataWipe` 的 0 / 2 / 4 收敛与 EOF 取消（3）
