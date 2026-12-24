@@ -7,10 +7,29 @@ PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 CI 的 .github/scripts/verify-release.ps1 会校验这 4 项一致（有 tag 时一并校验 tag 名）；
 tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README，不再硬编码版本号。
 
-版本号: 2.6.0
+版本号: 2.7.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.7.0 - 第 3 轮修复 E（-Doctor 只读体检）:
+     - 新增 -Doctor：只做前置条件体检并退出，不删除文件/注册表、不停服务、
+       不杀进程、不写 transcript、不进入删除流程；不要求 -Yes，不弹删除确认
+     - 8 项检查：PowerShell 版本/edition、管理员权限、执行策略与 MOTW/Zone.Identifier、
+       日志/报告路径可写（可创建目录）、系统盘剩余空间、用户目录/Known Folder 重定向与
+       目标根 junction/链接汇总、相关服务状态（只读）、OS build/长路径支持
+     - 每项输出 PASS/WARN/FAIL + 实际值 + 期望值/建议 + 是否阻断；汇总 FAIL 数；
+       全 PASS/WARN 退出码 0，存在 FAIL 退出码 2，参数错误仍为 4
+     - -Doctor -ReportPath 导出 JSON/文本，默认与日志同口径脱敏；
+       与 -DryRun 组合时先输出 Doctor 再输出计划摘要，Doctor 报告写同名 .doctor 文件，
+       存在 FAIL 时最终退出码为 2 但不中断 DryRun 只读枚举
+     - ISE 显式 -Doctor 放行；无参数 ISE 执行仍拒绝（退出码 4）
+     - 不做自动修复/自动提权/改执行策略/解除 MOTW/Defender/UAC/防火墙检查/联网
+     - 测试：每项 PASS/WARN/FAIL 分支、退出码、无删除/无服务操作、ISE 显式 Doctor、
+       -Doctor -DryRun、报告脱敏；Windows CI 增加 Doctor smoke
+     - 不改变删除集合、删除顺序、退出码契约与 DryRun 报告结构
+
 ------------------------------------------------------------------------
 
 2.6.0 - 第 3 轮修复 D（确认页 2.0：看得懂、可对账）:

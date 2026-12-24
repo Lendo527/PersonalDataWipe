@@ -178,11 +178,46 @@ jobs:
           $global:LASTEXITCODE = 0
           Write-Host 'SMOKE OK: sentinel 保留、无 transcript、报告已生成、退出码 0 / 4 符合契约'
 
+      - name: Doctor smoke（只读，无删除）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sentinelFile = Join-Path $env:TEMP ('pdw-doctor-sentinel-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+          Set-Content -LiteralPath $sentinelFile -Value 'doctor-do-not-delete'
+          $reportPath = Join-Path $env:TEMP ('pdw-doctor-report-{0}.json' -f [guid]::NewGuid().ToString('N'))
+          $output = & .\PersonalDataWipe.ps1 -Doctor -NonInteractive -ReportPath $reportPath *>&1
+          $code = $LASTEXITCODE
+          $text = ($output | ForEach-Object { "$_" }) -join "`n"
+          Write-Host $text
+
+          if (-not (Test-Path -LiteralPath $sentinelFile)) { throw 'Doctor 删除了 sentinel 文件' }
+          if ($code -ne 0) { throw "Doctor 退出码 $code，期望 0（windows-latest 管理员 + 全部 PASS/WARN）" }
+          if ($text -notmatch 'PersonalDataWipe Doctor') { throw '控制台缺少 Doctor 标题' }
+          if ($text -notmatch '\[PASS\]') { throw '控制台缺少 PASS 检查项' }
+          if ($text -notmatch '汇总: PASS') { throw '控制台缺少 Doctor 汇总' }
+          if (-not (Test-Path -LiteralPath $reportPath)) { throw "Doctor 未生成报告: $reportPath" }
+          $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $report.Doctor -or -not $report.Doctor.Checks) { throw 'Doctor 报告缺少 Checks' }
+          if (@($report.Doctor.Checks).Count -lt 8) { throw "Doctor 检查项不足 8: $(@($report.Doctor.Checks).Count)" }
+          if ($report.Doctor.ExitCode -ne 0) { throw "Doctor 报告 ExitCode $($report.Doctor.ExitCode)，期望 0" }
+          $joined = (@($report.Doctor.Checks) | ForEach-Object { "$($_.Actual) $($_.Expected) $($_.Suggestion)" }) -join "`n"
+          if ($env:USERNAME -and $joined -match [regex]::Escape($env:USERNAME)) {
+            throw 'Doctor 报告未脱敏：包含当前用户名'
+          }
+
+          # 参数错误退出码必须是 4（Doctor 也不允许非法参数）
+          $bad = & .\PersonalDataWipe.ps1 -Doctor -PreviewLimit 0 -NonInteractive *>&1
+          if ($LASTEXITCODE -ne 4) { throw "Doctor 参数错误退出码 $LASTEXITCODE，期望 4" }
+
+          Remove-Item -LiteralPath $sentinelFile -Force -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          Write-Host 'DOCTOR SMOKE OK: 只读、8 项检查、脱敏报告、退出码 0 / 4'
+
       - name: 清理 smoke 现场
         if: always()
         shell: pwsh
         run: |
-          Get-ChildItem -LiteralPath $env:TEMP -Filter 'pdw-smoke-*' -ErrorAction SilentlyContinue |
+          Get-ChildItem -LiteralPath $env:TEMP -Filter 'pdw-*' -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
           Remove-Item -Path 'HKCU:\Software\PersonalDataWipeSmoke' -Recurse -Force -ErrorAction SilentlyContinue
 

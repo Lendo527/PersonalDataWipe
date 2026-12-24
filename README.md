@@ -5,7 +5,7 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.6.0
+- **版本**: v2.7.0
 - **发布日期**: 2026-12-24
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
@@ -19,6 +19,7 @@
 - [参数说明](#参数说明)
 - [确认页预览](#确认页预览v230-引入--v260-确认页-20)
 - [DryRun 计划模式](#dryrun-计划模式)
+- [Doctor 只读体检](#doctor-只读体检v270)
 - [模块选择与排除](#模块选择与排除)
 - [21 个清理模块](#21-个清理模块)
 - [使用方法](#使用方法)
@@ -27,6 +28,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.7.0 修复摘要](#270-修复摘要)
 - [2.6.0 修复摘要](#260-修复摘要)
 - [2.5.1 修复摘要](#251-修复摘要)
 - [2.5.0 修复摘要](#250-修复摘要)
@@ -95,7 +97,7 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 .\PersonalDataWipe.ps1 [-AllUsers] [-IncludeOtherDrives] [-IncludeRemovable]
                        [-SystemWide] [-SecureErase] [-IncludeVss]
                        [-NonInteractive] [-Yes] [-TestMode]
-                       [-DryRun] [-ReportPath <path>] [-FullReport]
+                       [-DryRun] [-Doctor] [-ReportPath <path>] [-FullReport]
                        [-MaxReportTargets <n>]
                        [-PreviewLimit <n>] [-FullPreview]
                        [-Modules <id|name,...>] [-Exclude <id|name,...>]
@@ -114,7 +116,8 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | `-Yes` | 跳过开始前的 Y/N 确认 |
 | `-TestMode` | 强制测试模式（等价于 `WIPE_TEST_MODE=1`）；保留 `[TEST]` 输出与脱敏摘要，默认不写 transcript |
 | `-DryRun` | 计划模式：零破坏性副作用枚举目标，输出模块/动作/状态与汇总；不写 transcript |
-| `-ReportPath` | 仅与 `-DryRun` 配合：按扩展名导出 JSON（`.json`）或文本（其他）计划报告；默认脱敏 |
+| `-Doctor` | 只读前置体检：8 项环境检查，输出 PASS/WARN/FAIL；不删除/不停服务/不杀进程/不写 transcript，不进入删除流程；可与 `-DryRun` 组合 |
+| `-ReportPath` | 与 `-DryRun` 或 `-Doctor` 配合：按扩展名导出 JSON（`.json`）或文本（其他）报告；默认脱敏 |
 | `-FullReport` | 仅与 `-DryRun` 配合：报告中保留原始路径（用户名/机器名），首行提示含个人数据 |
 | `-MaxReportTargets` | 仅与 `-DryRun` 配合：逐目标明细上限（默认 5000）；超出时报告标记 `Truncated/Omitted` |
 | `-PreviewLimit` | 确认页**枚举与打印**的统一上限（默认 `50`）：达到上限即提前停止枚举，超出部分显示为「其余未枚举」，**不会**先全量读取整个目录 |
@@ -290,6 +293,75 @@ M20      1           0       0             1             0
 - `-ReportPath` / `-FullReport` 仅能与 `-DryRun` 一起使用；单独使用会以退出码 `4` 中止
 
 DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现非法路径/枚举失败为 `2`。
+
+---
+
+## Doctor 只读体检（v2.7.0）
+
+`-Doctor` 只做前置条件体检，然后退出：**不删除文件/注册表、不停止服务、不终止进程、不写 transcript、不进入删除流程**。它不要求 `-Yes`，也不会弹出删除确认。
+
+```powershell
+.\PersonalDataWipe.ps1 -Doctor
+.\PersonalDataWipe.ps1 -Doctor -ReportPath .\doctor.json
+.\PersonalDataWipe.ps1 -Doctor -DryRun              # 先体检，再输出 DryRun 计划摘要
+```
+
+### 检查项
+
+| # | 检查 | PASS | WARN | FAIL | 阻断真实清理 |
+|---|---|---|---|---|---|
+| 1 | PowerShell 版本 / edition | 5.1 Desktop / 7.x Core | 6.x、edition 与主版本不匹配 | < 5.1 | 是（< 5.1） |
+| 2 | 管理员权限 | 已提权 | 未提权 + `-Doctor -DryRun` | 未提权（单独 `-Doctor`） | 是（未提权） |
+| 3 | 执行策略 / MOTW | 策略允许且无 `Zone.Identifier` | 仅 MOTW 或仅受限策略 | 两者同时存在 | 否 |
+| 4 | 日志 / 报告路径 | 首选日志目录与报告父目录可写 | 回退到其他候选 | 全部不可写 | 否 |
+| 5 | 磁盘剩余空间 | 系统盘 ≥ 1 GB | 100 MB – 1 GB | < 100 MB | 否 |
+| 6 | 用户目录 / Known Folder / junction | 无重定向、无链接 | 有重定向或 junction | USERPROFILE 无效 | 是（USERPROFILE 无效） |
+| 7 | 相关服务状态（只读） | `TokenBroker` / `wlidsvc` / `NgcSvc` 可查询且运行 | 缺失或未运行 | 无法查询 | 否 |
+| 8 | OS build / 长路径 | Win10 1809+ / Win11，`LongPathsEnabled=1` | build 过旧或长路径未启用 | 非 Windows | 是（非 Windows） |
+
+> **唯一写操作**在检查 4：会创建并立即删除一个探针文件；必要时创建日志目录，探针完成后删除空目录。除此之外 Doctor 不写入任何文件、不写 transcript、不写日志。
+> 检查 7 只调用 `Get-Service` 读取状态，不会启动/停止服务。
+
+### 输出、报告与退出码
+
+每项输出 `PASS` / `WARN` / `FAIL`，并给出**实际值、期望值/建议、是否阻断真实清理**；末尾汇总 `PASS/WARN/FAIL` 与阻断项数。
+
+| 情况 | 退出码 |
+|---|---|
+| 全部 PASS / WARN | `0` |
+| 存在 FAIL | `2` |
+| 参数错误（如 `-PreviewLimit 0`、`-Modules ""`、`-LogPath` 指向目录） | `4` |
+
+- `-Doctor -ReportPath .\doctor.json`：导出 JSON 报告；其他扩展名为文本报告
+- 控制台与报告默认与日志同口径脱敏（`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），报告首行提示仍可能暴露系统与软件信息，请勿外发
+- `-Doctor` 不支持 `-FullReport`（原始路径导出仅用于 `-DryRun` 计划报告）
+- 与 `-DryRun` 组合时：**先输出 Doctor，再输出 DryRun 计划摘要**；`-ReportPath` 仍用于 DryRun 计划报告，Doctor 报告写入同名 `.doctor` 文件（如 `wipe-plan.doctor.json`）；Doctor 存在 FAIL 时最终退出码仍为 `2`，但不中断 DryRun 的只读枚举。Doctor 的日志/报告可写性探针仍会执行（创建并立即删除探针文件，不触碰用户数据），不改变 DryRun 的删除语义。
+
+示例（节选）：
+
+```text
+[ 1/8 ] [PASS] PowerShell 版本 / edition
+      实际: PowerShell 7.4.6（Core）
+      期望: Windows PowerShell 5.1 或 PowerShell 7.x
+      阻断: 否
+      建议: PowerShell 7 下 M20.6 PasswordVault 不可用会跳过；需要完整清理请用 Windows PowerShell 5.1
+...
+[ 6/8 ] [WARN] 用户目录 / Known Folder 重定向与 junction
+      实际: USERPROFILE=%USERPROFILE%；Known Folder 重定向 0 项；junction/链接 1 个；%USERPROFILE%\AppData\Local\Temp
+      期望: 用户目录有效、Known Folder 未重定向、目标根上无 junction/链接
+      阻断: 否
+      建议: 目标根上存在 junction/符号链接：相关目标会被拒绝删除（[REJECT]），请先确认链接指向
+
+汇总: PASS 5 | WARN 3 | FAIL 0 | 阻断项 0 -> 退出码 0
+```
+
+### ISE
+
+在 ISE 中无参数执行仍会被拒绝（退出码 `4`）；显式 `-Doctor` 是允许的只读入口：
+
+```powershell
+.\PersonalDataWipe.ps1 -Doctor
+```
 
 ---
 
@@ -548,10 +620,10 @@ transcript 从 v2.2.0 起**默认关闭**：默认只写脱敏结构化摘要，
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 全部成功（或测试/DryRun 扫描完成） |
-| 2 | 存在失败项（见日志错误表）；也包括主流程未处理的终止异常 |
+| 0 | 全部成功（或测试/DryRun/Doctor 扫描完成且无 FAIL） |
+| 2 | 存在失败项（见日志错误表）；也包括主流程未处理的终止异常与 `-Doctor` 存在 FAIL |
 | 3 | 用户取消、输入非 `Y`，或 stdin EOF / 非交互宿主下无法确认 |
-| 4 | 前置检查失败（未提权、参数冲突、`-Modules` 为空、ISE 无参运行等） |
+| 4 | 前置检查失败（未提权、参数冲突、`-Modules` 为空、`-Doctor` 参数错误、ISE 无参运行等） |
 
 契约保证：脚本不会以 `1`（未处理异常）退出。`Start-PersonalDataWipe` 外层有兜底 `catch`，`Read-Host` 在 EOF 下按取消处理。
 
@@ -617,6 +689,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - NgcSvc 停止前会保存原状态，删除后按原状态恢复；若原本为停止/禁用，不会被重新启动
 - 覆盖缺口（下一批）：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录；`Prefetch` / `Timeline(ActivitiesCache)` / `InputPersonalization` 尚未纳入（`C:\Windows\Prefetch` 受路径守卫限制），见 VERSION 2.2.0 记录
 - v2.3.0 补充：上述整目录目标已在确认页逐项展开（只读显示），删除粒度本身未改变
+
+---
+
+## 2.7.0 修复摘要
+
+v2.7.0（第 3 轮修复 E）新增 **`-Doctor` 只读体检**：只做前置条件检查并退出，**不删除文件/注册表、不停服务、不杀进程、不写 transcript、不进入删除流程**；删除集合、删除顺序、退出码 `0/2/3/4` 契约与 DryRun 报告结构保持不变。
+
+1. **8 项检查**：PowerShell 版本/edition、管理员权限、执行策略与 MOTW/`Zone.Identifier`、日志/报告路径可写（可创建目录）、系统盘剩余空间、用户目录/Known Folder 重定向与目标根 junction/链接汇总、相关服务状态（只读）、OS build/长路径支持。
+2. **PASS/WARN/FAIL**：每项输出实际值、期望值/建议、是否阻断真实清理；汇总 `PASS/WARN/FAIL` 与阻断项数。全 PASS/WARN 退出码 `0`，存在 FAIL 退出码 `2`，参数错误仍为 `4`。
+3. **报告导出**：`-Doctor -ReportPath` 支持 JSON/文本，默认与日志同口径脱敏；与 `-DryRun` 组合时 Doctor 报告写入同名 `.doctor` 文件，`-ReportPath` 仍为 DryRun 计划报告。
+4. **与 DryRun 组合**：先输出 Doctor，再输出 DryRun 计划摘要；Doctor 不改变 DryRun 零副作用语义，存在 FAIL 时最终退出码为 `2` 但不中断只读枚举。
+5. **ISE**：显式 `-Doctor` 允许在 ISE 中运行；无参数 ISE 执行仍拒绝（退出码 `4`）。
+6. **不做**：不自动修复、不自动提权、不修改执行策略、不解除 MOTW、不检查/修改 Defender/UAC/防火墙、不联网。
+7. **测试与 CI**：Pester 覆盖每项 PASS/WARN/FAIL 分支、退出码、无删除/无服务操作、ISE 显式 Doctor、`-Doctor -DryRun` 与报告脱敏；Windows `smoke` 增加 Doctor smoke（8 项检查、脱敏报告、退出码 0/4）。
+8. **版本与发布**：版本升至 `2.7.0`，更新 README/VERSION/`SHA256SUMS.txt`；CI 5.1/7 全绿后打 annotated tag `v2.7.0` 并创建 Release。
+
+### 升级注意（2.7.0）
+
+- `-Doctor` 是新增只读开关，不影响现有调用；不传 `-Doctor` 时行为与 v2.6.0 完全一致。
+- `-Doctor -ReportPath` 的报告结构与 `-DryRun` 计划报告不同（`Doctor.Summary` / `Doctor.Checks`）；解析方请按 `Tool` / `Mode` 区分。
+- `-Doctor` 单独运行且未提权时，管理员检查为 FAIL，退出码 `2`；只读环境核对请用 `-Doctor -DryRun`。
+- 检查 4 会创建并删除探针文件/空目录，这是 Doctor 唯一的写操作；不写 transcript、不写日志。
 
 ---
 
@@ -792,6 +886,7 @@ v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没�
 - 安全递归删除（含 Windows 临时目录 junction 集成测试；无权限自动 skip）、祖先 junction 拒绝删除、`HKU\.DEFAULT` 状态判定
 - `cipher /w` 盘符作用域、`-Modules` 顺序与空值、ISE 守卫、`-LogPath` 归一化、失败统计
 - 入口守卫、`$MyInvocation.InvocationName` 在 `-File` 与 dot-source 下的行为
+- **Doctor（v2.7.0）**：8 项检查各自的 PASS/WARN/FAIL 分支、汇总与退出码（0/2）、`-Doctor` 不删除/不停服务/不杀进程/不写 transcript、ISE 显式 `-Doctor`、`-Doctor -DryRun` 先体检后计划摘要、Doctor JSON/文本报告默认脱敏
 - 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用、文件树不用 `Remove-Item -Recurse`）
 - 版本号与发布日期一致性（脚本 `$script:Version` / `$script:BuildDate` 为唯一真相源）
 
@@ -805,13 +900,14 @@ Invoke-Pester ./tests
 
 CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.1）与 `pwsh`（7）矩阵，分别执行语法解析与 Pester 5。Pester 模块按 PowerShell 版本分别缓存（缓存键含 shell 与固定 Pester 版本），命中时跳过联网安装，未命中/缓存不可用时回退 `Install-Module`，安装失败会让作业失败（不会假绿）。**CI 的 Pester 只做解析、dot-source 与 mock 测试，不执行真实清理**。
 
-Windows `-DryRun` smoke（`smoke` 作业，同样在 `windows-latest`）：
+Windows smoke（`smoke` 作业，同样在 `windows-latest`）：
 
 1. 在 `%TEMP%` 创建 sentinel 文件、在 `HKCU:\Software\PersonalDataWipeSmoke` 创建 sentinel 注册表值；
 2. 执行 `.\PersonalDataWipe.ps1 -DryRun -NonInteractive -Yes -Modules M01,M03 -PreviewLimit 5 -ReportPath <temp>\dryrun.json`，断言：sentinel 文件与注册表值都还在、没有 transcript / 日志文件、报告 JSON 生成且含 `Summary`、退出码为 0、控制台输出含 `DRY-RUN` 与计划摘要；
-3. 再执行 `.\PersonalDataWipe.ps1 -Modules ""`，断言退出码为 4（模块选择为空）。
+3. 再执行 `.\PersonalDataWipe.ps1 -Modules ""`，断言退出码为 4（模块选择为空）；
+4. 执行 `.\PersonalDataWipe.ps1 -Doctor -NonInteractive -ReportPath <temp>\doctor.json`，断言：sentinel 仍在、退出码为 0、控制台含 Doctor 标题 / `[PASS]` / 汇总、报告含 `Doctor.Checks` 且至少 8 项、报告默认脱敏、`-PreviewLimit 0` 退出码为 4。
 
-smoke 只做只读枚举，不删除任何真实数据。
+smoke 只做只读枚举与 Doctor 体检，不删除任何真实数据。
 
 发布闸门（任何 push / PR 都会运行）：
 
@@ -861,6 +957,10 @@ A: 可以。用 `-Modules M01,M07` 选择、`-Exclude M20,M21` 排除（支持 I
 
 A: 用 `-DryRun`。它不会删除/写注册表/停服务/杀进程/启动 WSL，输出按模块聚合的 `would-delete / skipped / requires-admin / scope-excluded` 汇总；加 `-ReportPath .\wipe-plan.json` 可导出计划（默认已脱敏，超过 `-MaxReportTargets` 会截断并标记）。
 
+### Q: 怎么先确认这台机器能不能跑？
+
+A: 用 `-Doctor`。它只做 8 项前置体检（PowerShell、管理员、执行策略/MOTW、日志/报告路径、磁盘、用户目录/junction、服务、OS build/长路径），输出 `PASS/WARN/FAIL` 后退出，不删除、不停服务、不杀进程、不写 transcript。全 PASS/WARN 退出码 `0`，存在 FAIL 退出码 `2`；加 `-ReportPath .\doctor.json` 可导出脱敏报告。`-Doctor -DryRun` 会先体检再给计划摘要。
+
 ### Q: 日志里会不会泄露用户名或路径？
 
 A: 默认不生成 transcript，只写脱敏 `*.summary.json`；DryRun 报告/控制台同样对用户名、SID、用户目录、机器名做脱敏（`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），凭据只记录数量。需要原始路径时显式 `-FullReport`，报告首行会提示含个人数据。`-Transcript` 的强杀/断电场景无法保证完全脱敏，详见“日志位置与脱敏”的边界说明。
@@ -895,7 +995,7 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 
 ### 入口结构
 
-- 顶层 `param()` 声明全部参数（含 `-DryRun` / `-Modules` / `-Exclude` / `-Transcript` / `-NoTranscript` / `-ReportPath` / `-FullReport` / `-MaxReportTargets`）
+- 顶层 `param()` 声明全部参数（含 `-Doctor` / `-DryRun` / `-Modules` / `-Exclude` / `-Transcript` / `-NoTranscript` / `-ReportPath` / `-FullReport` / `-MaxReportTargets`）
 - `Start-PersonalDataWipe` 是外层包装：只负责把未处理的终止错误收敛到退出码 `2`
 - 全部可执行业务位于 `Invoke-WipeMain`（由 `Start-PersonalDataWipe` 以 `@PSBoundParameters` 调用）
 - 文件末尾守卫依次做 ISE 无参检测与入口判断：
@@ -929,7 +1029,9 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 | `Get-WipeLogPathCandidatesSafe` | 日志候选目录过滤（`%PUBLIC%` 不在清理范围） |
 | `Resolve-WipeLogPathInput` | `-LogPath` 归一化与边界校验 |
 | `Resolve-WipeConfirmation` | 开始前确认判定（含 EOF / 非交互） |
-| `Test-WipeEntryAllowed` | 入口守卫（ISE 无参执行拒绝） |
+| `Test-WipeDoctor*` / `Get-WipeDoctorChecks` | 8 项只读体检（PASS/WARN/FAIL；不删除、不停服务、不杀进程） |
+| `Export-WipeDoctorReport` | Doctor JSON/文本报告导出（默认与日志同口径脱敏） |
+| `Test-WipeEntryAllowed` | 入口守卫（ISE 无参执行拒绝；显式 `-Doctor` 放行） |
 | `Remove-RegistryKey` | 注册表键删除（`-LiteralPath` 语义） |
 | `Remove-PathWildcard` | 通配符删除（父目录先过断言） |
 | `Stop-ProcessAndWait` | 进程终止并等待（测试模式 / 安全开关保护；kill / 超时 / 拒绝退出均有测试） |

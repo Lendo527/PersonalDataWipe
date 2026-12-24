@@ -61,8 +61,14 @@
     与汇总。不启动 transcript、不写真实日志、不停止服务、不终止进程、
     不修改 Appx、不启动 WSL 发行版。可与 -TestMode 组合（组合时仍不写 transcript）。
 
+.PARAMETER Doctor
+    只读前置体检：执行 8 项环境检查（PowerShell 版本/edition、管理员、执行策略与 MOTW、
+    日志/报告路径、磁盘空间、用户目录/Known Folder/junction、服务状态、OS build/长路径），
+    输出 PASS/WARN/FAIL 并退出。不删除文件/注册表、不停服务、不杀进程、不写 transcript、
+    不进入删除流程；不要求 -Yes。可与 -DryRun 组合（先体检，再输出计划摘要）。
+
 .PARAMETER ReportPath
-    与 -DryRun 配合，把计划导出为 JSON（扩展名 .json）或文本（其他扩展名）。
+    与 -DryRun 或 -Doctor 配合，把计划/体检结果导出为 JSON（扩展名 .json）或文本（其他扩展名）。
     报告含个人数据位置，请勿外发。
 
 .PARAMETER Modules
@@ -128,6 +134,7 @@ param(
     [switch]$Yes,
     [switch]$TestMode,
     [switch]$DryRun,
+    [switch]$Doctor,
     [string]$ReportPath,
     [string[]]$Modules,
     [string[]]$Exclude,
@@ -143,7 +150,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.6.0"
+$script:Version = "2.7.0"
 $script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -160,6 +167,7 @@ $script:OpCounter = 0
 $script:TestMode = $false
 $script:TestModeExplicit = $false
 $script:DryRun = $false
+$script:DoctorMode = $false
 # DryRun 目标用 List 累积：数组 += 在大目录（数万条）上是 O(N²) 引用拷贝
 $script:DryRunTargets = New-Object System.Collections.Generic.List[object]
 $script:DryRunFullReport = $false
@@ -241,6 +249,7 @@ function New-WipeOptions {
         [switch]$NonInteractive,
         [switch]$Yes,
         [switch]$DryRun,
+        [switch]$Doctor,
         [switch]$Transcript,
         [switch]$NoTranscript,
         [switch]$FullReport,
@@ -260,8 +269,9 @@ function New-WipeOptions {
         NonInteractive     = [bool]$NonInteractive
         AutoConfirm        = [bool]$Yes
         DryRun             = [bool]$DryRun
-        # transcript 默认关闭；只有显式 -Transcript 且未同时 -NoTranscript / -DryRun 时开启
-        TranscriptEnabled  = [bool]($Transcript -and -not $NoTranscript -and -not $DryRun)
+        Doctor             = [bool]$Doctor
+        # transcript 默认关闭；只有显式 -Transcript 且未同时 -NoTranscript / -DryRun / -Doctor 时开启
+        TranscriptEnabled  = [bool]($Transcript -and -not $NoTranscript -and -not $DryRun -and -not $Doctor)
         NoTranscript       = [bool]$NoTranscript
         FullReport         = [bool]$FullReport
         MaxReportTargets   = $MaxReportTargets
@@ -543,6 +553,810 @@ function Test-WipeEntryAllowed {
         return '在 PowerShell ISE 中无参数执行（F5/F8/运行选中内容）会按默认参数触发全量真实清理'
     }
     return $null
+}
+
+# ============================================================
+# Doctor 只读体检（v2.7.0）
+# 约束：只做前置条件检查；不删除文件/注册表、不停服务、不杀进程、不写 transcript、
+#       不进入删除流程。唯一写操作是日志/报告目录可写性检查的探针文件
+#       （创建后立即删除；必要时创建目录，探针完成后删除空目录）。
+# ============================================================
+
+# 构造一条体检结果（纯函数）：Status 仅接受 PASS / WARN / FAIL
+function New-WipeDoctorCheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][ValidateSet('PASS', 'WARN', 'FAIL')][string]$Status,
+        [string]$Actual = '',
+        [string]$Expected = '',
+        [string]$Suggestion = '',
+        [bool]$Blocking = $false
+    )
+    return [pscustomobject]@{
+        Id         = $Id
+        Name       = $Name
+        Status     = $Status
+        Actual     = $Actual
+        Expected   = $Expected
+        Suggestion = $Suggestion
+        Blocking   = [bool]$Blocking
+    }
+}
+
+# 汇总体检结果（纯函数）：存在 FAIL 时退出码为 2，否则为 0
+function Get-WipeDoctorSummary {
+    param([object[]]$Checks = @())
+    $pass = 0
+    $warn = 0
+    $fail = 0
+    $blockingFail = 0
+    foreach ($check in @($Checks)) {
+        if (-not $check -or -not $check.Status) { continue }
+        switch ([string]$check.Status) {
+            'PASS' { $pass++ }
+            'WARN' { $warn++ }
+            'FAIL' {
+                $fail++
+                if ($check.Blocking) { $blockingFail++ }
+            }
+        }
+    }
+    $exitCode = if ($fail -gt 0) { 2 } else { 0 }
+    return [pscustomobject]@{
+        Total        = @($Checks).Count
+        Pass         = $pass
+        Warn         = $warn
+        Fail         = $fail
+        BlockingFail = $blockingFail
+        ExitCode     = $exitCode
+    }
+}
+
+# Doctor 运行模式文本
+function Get-WipeDoctorModeText {
+    param([switch]$DryRun)
+    if ($DryRun) { return 'doctor+dry-run' }
+    return 'doctor'
+}
+
+# 目录写探针：创建目录（如需）、写一个探针文件并立即删除，最后删除自己创建的空目录。
+# -Probe 仅供测试注入；返回 $true 表示可写。
+function Test-WipeDoctorDirectoryWritable {
+    param(
+        [string]$Path,
+        [scriptblock]$Probe = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ($Probe) {
+        try { return [bool](& $Probe $Path) } catch { return $false }
+    }
+    $created = $false
+    $probeFile = $null
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+            $created = $true
+        }
+        $probeFile = Join-Path $Path ('.wipe-doctor-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($probeFile, '')
+        [IO.File]::Delete($probeFile)
+        $probeFile = $null
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($probeFile) {
+            try { [IO.File]::Delete($probeFile) } catch { }
+        }
+        if ($created) {
+            try { [IO.Directory]::Delete($Path, $false) } catch { }
+        }
+    }
+}
+
+# 同时兼容 \ 与 / 的父目录 / 叶名解析（Pester 在非 Windows 上也会跑这些函数）
+function Get-WipeDoctorParentPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $trimmed = $Path.TrimEnd('\', '/')
+    $index = $trimmed.LastIndexOfAny([char[]]@('\', '/'))
+    if ($index -le 0) { return $null }
+    return $trimmed.Substring(0, $index)
+}
+
+function Get-WipeDoctorLeafPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $trimmed = $Path.TrimEnd('\', '/')
+    $index = $trimmed.LastIndexOfAny([char[]]@('\', '/'))
+    if ($index -lt 0) { return $trimmed }
+    return $trimmed.Substring($index + 1)
+}
+
+# 1. PowerShell 版本 / edition
+function Test-WipeDoctorPowerShellVersion {
+    param(
+        [version]$PSVersion = $PSVersionTable.PSVersion,
+        [string]$Edition = [string]$PSVersionTable.PSEdition
+    )
+    $editionText = if ($Edition) { $Edition } else { '未知 edition' }
+    $actual = ('PowerShell {0}（{1}）' -f $PSVersion, $editionText)
+    $expected = 'Windows PowerShell 5.1 或 PowerShell 7.x'
+    $status = 'PASS'
+    $suggestion = ''
+    $blocking = $false
+    $major = 0
+    try { $major = [int]$PSVersion.Major } catch { $major = 0 }
+    if ($major -eq 5) {
+        if ($PSVersion -lt [version]'5.1') {
+            $status = 'FAIL'
+            $blocking = $true
+            $suggestion = '需要 Windows PowerShell 5.1 或更高版本'
+        } elseif ($Edition -and $Edition -ne 'Desktop') {
+            $status = 'WARN'
+            $suggestion = '5.x 通常应为 Desktop edition；当前 edition 与主版本不匹配'
+        } else {
+            $suggestion = 'Windows PowerShell 5.1 下 M20.6 PasswordVault 可用'
+        }
+    } elseif ($major -ge 7) {
+        if ($Edition -and $Edition -ne 'Core') {
+            $status = 'WARN'
+            $suggestion = '7.x 通常应为 Core edition；当前 edition 与主版本不匹配'
+        } else {
+            $suggestion = 'PowerShell 7 下 M20.6 PasswordVault 不可用会跳过；需要完整清理请用 Windows PowerShell 5.1'
+        }
+    } elseif ($major -eq 6) {
+        $status = 'WARN'
+        $suggestion = 'PowerShell 6 已停止支持；建议升级到 7.x 或使用 5.1'
+    } else {
+        $status = 'FAIL'
+        $blocking = $true
+        $suggestion = '需要 Windows PowerShell 5.1 或 PowerShell 7.x'
+    }
+    return New-WipeDoctorCheck -Id 'PSVersion' -Name 'PowerShell 版本 / edition' -Status $status `
+        -Actual $actual -Expected $expected -Suggestion $suggestion -Blocking $blocking
+}
+
+# 2. 管理员权限（真实清理阻断；-Doctor -DryRun 仅告警）
+function Test-WipeDoctorAdministrator {
+    param(
+        [bool]$IsAdministrator = $false,
+        [bool]$DryRun = $false
+    )
+    if ($IsAdministrator) {
+        return New-WipeDoctorCheck -Id 'Administrator' -Name '管理员权限' -Status 'PASS' `
+            -Actual '已提权（Administrator）' -Expected '真实清理需要管理员权限' -Blocking $false
+    }
+    if ($DryRun) {
+        return New-WipeDoctorCheck -Id 'Administrator' -Name '管理员权限' -Status 'WARN' `
+            -Actual '未提权（当前用户）' -Expected '真实清理需要管理员权限' `
+            -Suggestion '当前为 -Doctor -DryRun，只读体检不受影响；真实清理请以管理员身份运行' -Blocking $false
+    }
+    return New-WipeDoctorCheck -Id 'Administrator' -Name '管理员权限' -Status 'FAIL' `
+        -Actual '未提权（当前用户）' -Expected '真实清理需要管理员权限' `
+        -Suggestion '右键 PowerShell → 以管理员身份运行，或先加 -DryRun 做只读核对' -Blocking $true
+}
+
+# 3. 执行策略与 MOTW / Zone.Identifier（不自动修改策略、不自动 Unblock）
+function Test-WipeDoctorExecutionPolicy {
+    param(
+        [string]$EffectivePolicy = '',
+        [object[]]$PolicyList = @(),
+        [bool]$MotwPresent = $false,
+        [string]$ScriptPath = ''
+    )
+    $listParts = @()
+    foreach ($entry in @($PolicyList)) {
+        if (-not $entry) { continue }
+        $scope = [string]$entry.Scope
+        $policy = [string]$entry.ExecutionPolicy
+        if ($scope) { $listParts += ('{0}={1}' -f $scope, $policy) }
+    }
+    $motwText = if ($MotwPresent) { '存在（Zone.Identifier）' } else { '不存在' }
+    $policyText = if ($EffectivePolicy) { $EffectivePolicy } else { '未知' }
+    $actual = ('有效策略={0}；MOTW/Zone.Identifier={1}' -f $policyText, $motwText)
+    if ($listParts.Count -gt 0) { $actual += ('；{0}' -f ($listParts -join ', ')) }
+    $expected = '执行策略允许当前脚本运行，且脚本未被 MOTW 标记'
+    $status = 'PASS'
+    $suggestion = ''
+    $restricted = @('Restricted', 'AllSigned') -contains $EffectivePolicy
+    if ($MotwPresent -and $restricted) {
+        $status = 'FAIL'
+        $suggestion = ('脚本带 Zone.Identifier 且执行策略为 {0}；请手动 Unblock-File，或仅本次使用 -ExecutionPolicy Bypass（本工具不会自动修改策略/解除 MOTW）' -f $EffectivePolicy)
+    } elseif ($MotwPresent) {
+        $status = 'WARN'
+        $suggestion = '检测到 Zone.Identifier；如需长期使用请手动 Unblock-File，本工具不会自动解除 MOTW'
+    } elseif ($restricted) {
+        $status = 'WARN'
+        $suggestion = ('当前执行策略为 {0}；脚本能运行说明已通过显式 Bypass；本工具不会自动修改执行策略' -f $EffectivePolicy)
+    } elseif (-not $EffectivePolicy) {
+        $status = 'WARN'
+        $suggestion = '无法读取执行策略；请确认当前宿主允许运行本地脚本'
+    }
+    if ($ScriptPath -and $MotwPresent) {
+        $suggestion += ('；目标脚本: {0}' -f $ScriptPath)
+    }
+    return New-WipeDoctorCheck -Id 'ExecutionPolicy' -Name '执行策略与 MOTW / Zone.Identifier' -Status $status `
+        -Actual $actual -Expected $expected -Suggestion $suggestion -Blocking $false
+}
+
+# 4. 日志 / 报告路径可写（可创建目录）
+function Test-WipeDoctorStoragePaths {
+    param(
+        [string]$LogPath = '',
+        [string]$ReportPath = '',
+        [string[]]$CandidateDirectories = @(),
+        [scriptblock]$Probe = $null
+    )
+    $candidates = @($CandidateDirectories | Where-Object { $_ })
+    $writableIndex = -1
+    for ($i = 0; $i -lt $candidates.Count; $i++) {
+        if (Test-WipeDoctorDirectoryWritable -Path $candidates[$i] -Probe $Probe) {
+            $writableIndex = $i
+            break
+        }
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $status = 'PASS'
+    $actualParts = @()
+    $suggestions = @()
+
+    if ($LogPath) {
+        $logParent = Get-WipeDoctorParentPath -Path $LogPath
+        $explicitOk = $false
+        if ($logParent) {
+            $explicitOk = Test-WipeDoctorDirectoryWritable -Path $logParent -Probe $Probe
+        }
+        if ($explicitOk) {
+            $actualParts += ('指定 -LogPath 可写: {0}' -f $LogPath)
+        } elseif ($writableIndex -ge 0) {
+            $fallback = Join-Path $candidates[$writableIndex] ('PersonalDataWipe_{0}.log' -f $stamp)
+            $status = 'WARN'
+            $actualParts += ('指定 -LogPath 不可写，将回退: {0}' -f $fallback)
+            $suggestions += '检查 -LogPath 父目录权限，或改用可写目录'
+        } else {
+            $status = 'FAIL'
+            $actualParts += '指定 -LogPath 与默认候选均不可写'
+            $suggestions += '指定 -LogPath 到可写目录，或以管理员身份运行'
+        }
+    } else {
+        if ($writableIndex -eq 0) {
+            $resolved = Join-Path $candidates[0] ('PersonalDataWipe_{0}.log' -f $stamp)
+            $actualParts += ('默认日志目录可写: {0}' -f $resolved)
+        } elseif ($writableIndex -gt 0) {
+            $resolved = Join-Path $candidates[$writableIndex] ('PersonalDataWipe_{0}.log' -f $stamp)
+            $status = 'WARN'
+            $actualParts += ('首选日志目录不可写；回退到第 {0} 个候选: {1}' -f ($writableIndex + 1), $resolved)
+            $suggestions += '检查 %ProgramData% / %PUBLIC% 日志目录权限；回退路径仍可用'
+        } else {
+            $status = 'FAIL'
+            $actualParts += '所有默认日志候选目录均不可写'
+            $suggestions += '用 -LogPath 指定可写目录，或以管理员身份运行'
+        }
+    }
+
+    if ($ReportPath) {
+        $reportParent = Get-WipeDoctorParentPath -Path $ReportPath
+        if (-not $reportParent) {
+            $actualParts += ('报告路径缺少父目录: {0}' -f $ReportPath)
+            $suggestions += '为 -ReportPath 指定完整的文件路径'
+            $status = 'FAIL'
+        } elseif (Test-WipeDoctorDirectoryWritable -Path $reportParent -Probe $Probe) {
+            $actualParts += ('报告父目录可写: {0}' -f $reportParent)
+        } else {
+            $actualParts += ('报告父目录不可写: {0}' -f $reportParent)
+            $suggestions += '将 -ReportPath 指向可写目录'
+            $status = 'FAIL'
+        }
+    }
+
+    return New-WipeDoctorCheck -Id 'Storage' -Name '日志 / 报告路径可写（可创建目录）' -Status $status `
+        -Actual ($actualParts -join '；') -Expected '至少一个日志候选可写，且 -ReportPath 父目录可写' `
+        -Suggestion (($suggestions | Select-Object -Unique) -join '；') -Blocking $false
+}
+
+# 5. 磁盘剩余空间（系统盘优先；仅提示，不设硬阈值修复）
+function Test-WipeDoctorDiskSpace {
+    param(
+        [object[]]$Drives = @(),
+        [string]$SystemDrive = $env:SystemDrive
+    )
+    $target = ''
+    if ($SystemDrive) { $target = $SystemDrive.TrimEnd('\').TrimEnd(':') }
+    $drive = $null
+    foreach ($candidate in @($Drives)) {
+        if (-not $candidate) { continue }
+        $name = ([string]$candidate.Name).TrimEnd('\').TrimEnd(':')
+        if ($target -and ($name -ieq $target)) { $drive = $candidate; break }
+    }
+    if (-not $drive -and @($Drives).Count -gt 0) { $drive = @($Drives)[0] }
+    if (-not $drive) {
+        return New-WipeDoctorCheck -Id 'DiskSpace' -Name '磁盘剩余空间' -Status 'WARN' `
+            -Actual '未获取到系统盘容量信息' -Expected '系统盘剩余空间 ≥ 1 GB' `
+            -Suggestion '无法读取磁盘信息；请手动确认系统盘剩余空间' -Blocking $false
+    }
+    $free = [long]$drive.FreeBytes
+    $total = [long]$drive.TotalBytes
+    $freeGB = [math]::Round($free / 1GB, 2)
+    $totalGB = if ($total -gt 0) { [math]::Round($total / 1GB, 2) } else { 0 }
+    $actual = ('{0}: 剩余 {1} GB / 共 {2} GB' -f $drive.Name, $freeGB, $totalGB)
+    $expected = '系统盘剩余空间 ≥ 1 GB'
+    $status = 'PASS'
+    $suggestion = ''
+    if ($free -lt 100MB) {
+        $status = 'FAIL'
+        $suggestion = '剩余空间 < 100 MB：日志、cipher /w、VSS 与临时文件操作可能失败'
+    } elseif ($free -lt 1GB) {
+        $status = 'WARN'
+        $suggestion = '剩余空间 < 1 GB：建议先清理磁盘'
+    }
+    return New-WipeDoctorCheck -Id 'DiskSpace' -Name '磁盘剩余空间' -Status $status `
+        -Actual $actual -Expected $expected -Suggestion $suggestion -Blocking $false
+}
+
+# 路径比较（仅用于 Known Folder 一致性判断）
+function Test-WipeDoctorPathEqual {
+    param([string]$Left, [string]$Right)
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
+    $leftTrimmed = $Left.TrimEnd('\', '/')
+    $rightTrimmed = $Right.TrimEnd('\', '/')
+    return [string]::Equals($leftTrimmed, $rightTrimmed, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# 6. 用户目录 / Known Folder 重定向与目标根上的 junction / 链接汇总
+function Test-WipeDoctorUserPaths {
+    param(
+        [string]$UserProfile = $env:USERPROFILE,
+        [string]$AppData = $env:APPDATA,
+        [string]$LocalAppData = $env:LOCALAPPDATA,
+        [string]$KnownUserProfile = '',
+        [string]$KnownAppData = '',
+        [string]$KnownLocalAppData = '',
+        [object[]]$ReparsePaths = @()
+    )
+    $invalid = [string]::IsNullOrWhiteSpace($UserProfile) -or ($UserProfile -notmatch '^(?:[A-Za-z]:[\\/]|\\\\|/)')
+    $redirects = @()
+    if ($KnownUserProfile -and $UserProfile -and -not (Test-WipeDoctorPathEqual -Left $UserProfile -Right $KnownUserProfile)) {
+        $redirects += ('UserProfile: {0} → {1}' -f $UserProfile, $KnownUserProfile)
+    }
+    if ($KnownAppData -and $AppData -and -not (Test-WipeDoctorPathEqual -Left $AppData -Right $KnownAppData)) {
+        $redirects += ('AppData: {0} → {1}' -f $AppData, $KnownAppData)
+    }
+    if ($KnownLocalAppData -and $LocalAppData -and -not (Test-WipeDoctorPathEqual -Left $LocalAppData -Right $KnownLocalAppData)) {
+        $redirects += ('LocalAppData: {0} → {1}' -f $LocalAppData, $KnownLocalAppData)
+    }
+    $links = @($ReparsePaths | Where-Object { $_ } | Select-Object -Unique)
+    $status = 'PASS'
+    $blocking = $false
+    $suggestions = @()
+    if ($invalid) {
+        $status = 'FAIL'
+        $blocking = $true
+        $suggestions += 'USERPROFILE 为空或不是绝对路径；请检查当前宿主环境变量'
+    } elseif ($redirects.Count -gt 0 -or $links.Count -gt 0) {
+        $status = 'WARN'
+        if ($redirects.Count -gt 0) {
+            $suggestions += 'Known Folder 已重定向：请用 -DryRun 核对目标实际落点，必要时加 -IncludeOtherDrives'
+        }
+        if ($links.Count -gt 0) {
+            $suggestions += '目标根上存在 junction/符号链接：相关目标会被拒绝删除（[REJECT]），请先确认链接指向'
+        }
+    }
+    $actualParts = @()
+    $actualParts += ('USERPROFILE={0}' -f $(if ($UserProfile) { $UserProfile } else { '<空>' }))
+    $actualParts += ('Known Folder 重定向 {0} 项' -f $redirects.Count)
+    if ($redirects.Count -gt 0) { $actualParts += ($redirects -join '；') }
+    $actualParts += ('junction/链接 {0} 个' -f $links.Count)
+    if ($links.Count -gt 0) { $actualParts += (@($links | Select-Object -First 5) -join '；') }
+    return New-WipeDoctorCheck -Id 'UserPaths' -Name '用户目录 / Known Folder 重定向与 junction' -Status $status `
+        -Actual ($actualParts -join '；') -Expected '用户目录有效、Known Folder 未重定向、目标根上无 junction/链接' `
+        -Suggestion (($suggestions | Select-Object -Unique) -join '；') -Blocking $blocking
+}
+
+# 7. 相关服务状态（只读；不启动/停止服务）
+function Test-WipeDoctorServices {
+    param(
+        [object[]]$Services = @(),
+        [string[]]$RequiredNames = @('TokenBroker', 'wlidsvc', 'NgcSvc'),
+        [bool]$QueryFailed = $false
+    )
+    if ($QueryFailed) {
+        return New-WipeDoctorCheck -Id 'Services' -Name '相关服务状态（只读）' -Status 'FAIL' `
+            -Actual '无法查询服务状态' -Expected '可只读查询 TokenBroker / wlidsvc / NgcSvc' `
+            -Suggestion '请在 Windows 上以可读取服务状态的账户运行 -Doctor' -Blocking $false
+    }
+    $parts = @()
+    $missing = 0
+    $notRunning = 0
+    foreach ($name in @($RequiredNames)) {
+        $found = $null
+        foreach ($svc in @($Services)) {
+            if ($svc -and ([string]$svc.Name -ieq $name)) { $found = $svc; break }
+        }
+        if (-not $found) {
+            $parts += ('{0}=NotFound' -f $name)
+            $missing++
+            continue
+        }
+        $state = [string]$found.Status
+        if (-not $state) { $state = 'Unknown' }
+        $parts += ('{0}={1}' -f $name, $state)
+        if ($state -ne 'Running') { $notRunning++ }
+    }
+    $status = 'PASS'
+    $suggestions = @()
+    if ($missing -gt 0 -or $notRunning -gt 0) {
+        $status = 'WARN'
+        if ($missing -gt 0) {
+            $suggestions += '部分服务在当前系统不存在（不同 Windows 版本差异）；M20.5/M20.7 可能跳过相关目标'
+        }
+        if ($notRunning -gt 0) {
+            $suggestions += '部分服务未运行；本工具不会启动/停止服务，M20.5/M20.7 可能失败或跳过'
+        }
+    }
+    return New-WipeDoctorCheck -Id 'Services' -Name '相关服务状态（只读）' -Status $status `
+        -Actual ($parts -join '; ') -Expected 'TokenBroker / wlidsvc / NgcSvc 可只读查询（缺失/停止仅提示）' `
+        -Suggestion (($suggestions | Select-Object -Unique) -join '；') -Blocking $false
+}
+
+# 8. OS build / 长路径支持
+function Test-WipeDoctorOsBuild {
+    param(
+        [bool]$WindowsHost = $true,
+        [string]$OSDescription = '',
+        [version]$OSVersion = $null,
+        [int]$BuildNumber = 0,
+        [bool]$LongPathsEnabled = $false
+    )
+    if (-not $WindowsHost) {
+        $actual = '非 Windows 宿主'
+        if ($OSDescription) { $actual = ('非 Windows 宿主: {0}' -f $OSDescription) }
+        return New-WipeDoctorCheck -Id 'OsBuild' -Name 'OS build / 长路径支持' -Status 'FAIL' `
+            -Actual $actual -Expected 'Windows 10 / Windows 11' `
+            -Suggestion '本工具仅支持 Windows 10 / 11' -Blocking $true
+    }
+    if (-not $OSDescription) {
+        try { $OSDescription = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription }
+        catch { $OSDescription = [Environment]::OSVersion.VersionString }
+    }
+    $actual = ('{0}；Build {1}；LongPathsEnabled={2}' -f $OSDescription, $BuildNumber, ([int]$LongPathsEnabled))
+    $status = 'PASS'
+    $suggestions = @()
+    if ($BuildNumber -gt 0 -and $BuildNumber -lt 17763) {
+        $status = 'WARN'
+        $suggestions += 'OS build 低于 Windows 10 1809 (17763)；部分目标/服务可能不存在'
+    }
+    if (-not $LongPathsEnabled) {
+        $status = 'WARN'
+        $suggestions += '长路径未启用：>260 字符的深层路径可能删除失败并记 [FAIL]；可在组策略/注册表启用 LongPathsEnabled（本工具不会自动修改）'
+    }
+    return New-WipeDoctorCheck -Id 'OsBuild' -Name 'OS build / 长路径支持' -Status $status `
+        -Actual $actual -Expected 'Windows 10 1809+ / Windows 11，LongPathsEnabled=1' `
+        -Suggestion (($suggestions | Select-Object -Unique) -join '；') -Blocking $false
+}
+
+# 磁盘容量采集（只读）
+function Get-WipeDoctorDriveInfo {
+    $drives = @()
+    try {
+        foreach ($drive in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+            if ($null -eq $drive -or $null -eq $drive.Free) { continue }
+            $free = [long]$drive.Free
+            $used = 0
+            try { $used = [long]$drive.Used } catch { $used = 0 }
+            $drives += [pscustomobject]@{
+                Name       = [string]$drive.Name
+                FreeBytes  = $free
+                TotalBytes = ($free + $used)
+            }
+        }
+    } catch { }
+    return @($drives)
+}
+
+# 执行 8 项只读检查（采集函数只读；写探针仅发生在 Storage 检查）
+function Get-WipeDoctorChecks {
+    param(
+        [string]$LogPath = '',
+        [string]$ReportPath = '',
+        [switch]$DryRun
+    )
+    $checks = New-Object System.Collections.Generic.List[object]
+
+    # 1. PowerShell 版本 / edition
+    [void]$checks.Add((Test-WipeDoctorPowerShellVersion))
+
+    # 2. 管理员权限
+    [void]$checks.Add((Test-WipeDoctorAdministrator -IsAdministrator ([bool]$script:IsAdministrator) -DryRun:$DryRun))
+
+    # 3. 执行策略与 MOTW
+    $effectivePolicy = ''
+    $policyList = @()
+    try { $effectivePolicy = [string](Get-ExecutionPolicy) } catch { $effectivePolicy = '' }
+    try { $policyList = @(Get-ExecutionPolicy -List) } catch { $policyList = @() }
+    $motwPresent = $false
+    $scriptForMotw = $PSCommandPath
+    if (-not $scriptForMotw) { try { $scriptForMotw = $MyInvocation.PSCommandPath } catch { $scriptForMotw = '' } }
+    if ($scriptForMotw) {
+        try {
+            $zone = @(Get-Item -LiteralPath $scriptForMotw -Stream Zone.Identifier -ErrorAction SilentlyContinue)
+            $motwPresent = ($zone.Count -gt 0)
+        } catch { $motwPresent = $false }
+    }
+    [void]$checks.Add((Test-WipeDoctorExecutionPolicy -EffectivePolicy $effectivePolicy -PolicyList $policyList `
+        -MotwPresent $motwPresent -ScriptPath $scriptForMotw))
+
+    # 4. 日志 / 报告路径可写
+    $candidates = @()
+    try {
+        $candidates = @(Get-WipeLogPathCandidatesSafe -Candidates (Get-WipeLogPathCandidates) `
+            -Public $env:PUBLIC -ScopeRoots @($script:AllowedPathRoots))
+    } catch {
+        $candidates = @(Get-WipeLogPathCandidates)
+    }
+    [void]$checks.Add((Test-WipeDoctorStoragePaths -LogPath $LogPath -ReportPath $ReportPath -CandidateDirectories $candidates))
+
+    # 5. 磁盘剩余空间
+    [void]$checks.Add((Test-WipeDoctorDiskSpace -Drives (Get-WipeDoctorDriveInfo) -SystemDrive $env:SystemDrive))
+
+    # 6. 用户目录 / Known Folder / junction
+    $knownUserProfile = ''
+    $knownAppData = ''
+    $knownLocalAppData = ''
+    try { $knownUserProfile = [string][Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) } catch { }
+    try { $knownAppData = [string][Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData) } catch { }
+    try { $knownLocalAppData = [string][Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) } catch { }
+    $linkRoots = @()
+    foreach ($root in @($env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP) + @($script:AllowedPathRoots)) {
+        if ($root) { $linkRoots += $root }
+    }
+    $linkRoots = @($linkRoots | Select-Object -Unique)
+    $reparsePaths = @()
+    foreach ($root in $linkRoots) {
+        try {
+            $item = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+            if ($item -and (Test-IsReparsePoint -Item $item)) { $reparsePaths += $root }
+        } catch { }
+    }
+    [void]$checks.Add((Test-WipeDoctorUserPaths -UserProfile $env:USERPROFILE -AppData $env:APPDATA `
+        -LocalAppData $env:LOCALAPPDATA -KnownUserProfile $knownUserProfile -KnownAppData $knownAppData `
+        -KnownLocalAppData $knownLocalAppData -ReparsePaths $reparsePaths))
+
+    # 7. 服务状态（只读）
+    $services = @()
+    $queryFailed = $false
+    if (Get-Command -Name 'Get-Service' -ErrorAction SilentlyContinue) {
+        foreach ($name in @('TokenBroker', 'wlidsvc', 'NgcSvc')) {
+            try {
+                $svc = Get-Service -Name $name -ErrorAction Stop
+                $services += [pscustomobject]@{ Name = $name; Status = [string]$svc.Status }
+            } catch {
+                $services += [pscustomobject]@{ Name = $name; Status = 'NotFound' }
+            }
+        }
+    } else {
+        $queryFailed = $true
+    }
+    [void]$checks.Add((Test-WipeDoctorServices -Services $services -QueryFailed $queryFailed))
+
+    # 8. OS build / 长路径
+    $windowsHost = $false
+    try { $windowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) }
+    catch { $windowsHost = ($env:OS -eq 'Windows_NT') }
+    $osVersion = $null
+    try { $osVersion = [Environment]::OSVersion.Version } catch { $osVersion = $null }
+    $build = 0
+    if ($osVersion) { $build = [int]$osVersion.Build }
+    $longPaths = $false
+    try {
+        $lp = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -ErrorAction Stop
+        if ($lp -and $null -ne $lp.LongPathsEnabled) { $longPaths = ([int]$lp.LongPathsEnabled -eq 1) }
+    } catch { $longPaths = $false }
+    $osArgs = @{ WindowsHost = $windowsHost; BuildNumber = $build; LongPathsEnabled = $longPaths }
+    if ($osVersion) { $osArgs.OSVersion = $osVersion }
+    [void]$checks.Add((Test-WipeDoctorOsBuild @osArgs))
+
+    return [object[]]$checks
+}
+
+# 控制台文本（纯函数，便于测试）
+function Format-WipeDoctorConsole {
+    param(
+        [object[]]$Checks = @(),
+        [object]$Summary = $null,
+        [switch]$DryRun
+    )
+    if ($null -eq $Summary) { $Summary = Get-WipeDoctorSummary -Checks $Checks }
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add('========================================')
+    [void]$lines.Add('  PersonalDataWipe Doctor（只读体检）')
+    [void]$lines.Add(('  版本: v{0} | 模式: {1}' -f $script:Version, (Get-WipeDoctorModeText -DryRun:$DryRun)))
+    [void]$lines.Add('  只读：不删除文件/注册表、不停服务、不杀进程、不写 transcript')
+    [void]$lines.Add('========================================')
+    $total = @($Checks).Count
+    $index = 0
+    foreach ($check in @($Checks)) {
+        if (-not $check) { continue }
+        $index++
+        [void]$lines.Add(('[ {0}/{1} ] [{2}] {3}' -f $index, $total, $check.Status, $check.Name))
+        [void]$lines.Add(('      实际: {0}' -f $check.Actual))
+        [void]$lines.Add(('      期望: {0}' -f $check.Expected))
+        $blockingText = if ($check.Blocking) { '是' } else { '否' }
+        [void]$lines.Add(('      阻断: {0}' -f $blockingText))
+        if ($check.Suggestion) { [void]$lines.Add(('      建议: {0}' -f $check.Suggestion)) }
+    }
+    [void]$lines.Add('')
+    [void]$lines.Add(('汇总: PASS {0} | WARN {1} | FAIL {2} | 阻断项 {3} -> 退出码 {4}' -f `
+        $Summary.Pass, $Summary.Warn, $Summary.Fail, $Summary.BlockingFail, $Summary.ExitCode))
+    if ($Summary.Fail -gt 0) {
+        [void]$lines.Add(('⚠️ 存在 {0} 项 FAIL（退出码 2）；请先处理阻断项再执行真实清理' -f $Summary.Fail))
+    }
+    if ($DryRun) {
+        [void]$lines.Add('→ Doctor 检查完成，继续生成 DryRun 计划摘要（不改变 DryRun 零副作用语义）')
+    }
+    return [string[]]$lines
+}
+
+function Write-WipeDoctorConsole {
+    param(
+        [object[]]$Checks = @(),
+        [object]$Summary = $null,
+        [switch]$DryRun,
+        [string]$ReportPath = ''
+    )
+    if ($null -eq $Summary) { $Summary = Get-WipeDoctorSummary -Checks $Checks }
+    $lines = Format-WipeDoctorConsole -Checks $Checks -Summary $Summary -DryRun:$DryRun
+    foreach ($line in @($lines)) {
+        $display = Protect-WipeText -Text ([string]$line)
+        $color = 'Gray'
+        if ($display -match '\[PASS\]') { $color = 'Green' }
+        elseif ($display -match '\[WARN\]') { $color = 'Yellow' }
+        elseif ($display -match '\[FAIL\]') { $color = 'Red' }
+        elseif ($display -match '^(汇总:|⚠️)') { $color = 'Cyan' }
+        elseif ($display -match '^→') { $color = 'Magenta' }
+        elseif ($display -match '^(====|  PersonalDataWipe Doctor)') { $color = 'Cyan' }
+        Write-Host $display -ForegroundColor $color
+    }
+    if ($ReportPath) {
+        Write-Host (Protect-WipeText -Text ('📄 Doctor 报告已导出: {0}' -f $ReportPath)) -ForegroundColor Green
+    }
+}
+
+# Doctor 报告导出：JSON（.json）或文本；默认与日志同口径脱敏
+function Export-WipeDoctorReport {
+    param(
+        [string]$Path,
+        [object[]]$Checks = @(),
+        [object]$Summary = $null,
+        [switch]$DryRun,
+        [switch]$FullReport
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    if ($null -eq $Summary) { $Summary = Get-WipeDoctorSummary -Checks $Checks }
+    $rows = @()
+    foreach ($check in @($Checks)) {
+        if (-not $check) { continue }
+        $actual = if ($FullReport) { [string]$check.Actual } else { Protect-WipeText -Text ([string]$check.Actual) }
+        $expected = if ($FullReport) { [string]$check.Expected } else { Protect-WipeText -Text ([string]$check.Expected) }
+        $suggestion = if ($FullReport) { [string]$check.Suggestion } else { Protect-WipeText -Text ([string]$check.Suggestion) }
+        $rows += [pscustomobject]@{
+            Id         = $check.Id
+            Name       = $check.Name
+            Status     = $check.Status
+            Actual     = $actual
+            Expected   = $expected
+            Suggestion = $suggestion
+            Blocking   = [bool]$check.Blocking
+        }
+    }
+    $warning = if ($FullReport) {
+        '本报告含原始个人数据（用户名/计算机名/绝对路径），请勿外发；核查后请删除。'
+    } else {
+        '本报告已脱敏（用户名/SID/用户目录/机器名），仍可能暴露系统与软件信息，请勿外发；核查后请删除。'
+    }
+    $header = if ($FullReport) { '⚠️ ' + $warning } else { '# PersonalDataWipe Doctor（已脱敏）' }
+    $report = [ordered]@{
+        Warning     = $warning
+        FullReport  = [bool]$FullReport
+        Tool        = 'PersonalDataWipe'
+        Version     = $script:Version
+        GeneratedAt = (Get-Date).ToString('o')
+        Mode        = (Get-WipeDoctorModeText -DryRun:$DryRun)
+        Doctor      = [pscustomobject]@{
+            Summary  = $Summary
+            ExitCode = $Summary.ExitCode
+            Checks   = @($rows)
+        }
+    }
+    $resolved = $Path
+    try { $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+    catch {
+        try { $resolved = [IO.Path]::GetFullPath($Path) } catch { }
+    }
+    $parent = Split-Path -Parent $resolved
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+    }
+    if ($resolved -match '(?i)\.json$') {
+        Write-WipeUtf8File -Path $resolved -Content ($report | ConvertTo-Json -Depth 8)
+    } else {
+        $lines = New-Object System.Collections.ArrayList
+        [void]$lines.Add($header)
+        [void]$lines.Add(('版本: {0}  生成时间: {1}  模式: {2}' -f $report.Version, $report.GeneratedAt, $report.Mode))
+        [void]$lines.Add(('汇总: PASS {0} | WARN {1} | FAIL {2} | 阻断项 {3} | 退出码 {4}' -f `
+            $Summary.Pass, $Summary.Warn, $Summary.Fail, $Summary.BlockingFail, $Summary.ExitCode))
+        [void]$lines.Add('')
+        foreach ($row in $rows) {
+            $blockingText = if ($row.Blocking) { '是' } else { '否' }
+            $line = ('[{0}] {1} | {2} | 实际: {3} | 期望: {4} | 阻断: {5}' -f `
+                $row.Status, $row.Id, $row.Name, $row.Actual, $row.Expected, $blockingText)
+            if ($row.Suggestion) { $line += (' | 建议: {0}' -f $row.Suggestion) }
+            [void]$lines.Add($line)
+        }
+        [void]$lines.Add('')
+        [void]$lines.Add('⚠️ ' + $warning)
+        Write-WipeUtf8File -Path $resolved -Content (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
+    }
+    return $resolved
+}
+
+# -Doctor -DryRun 组合时，Doctor 报告使用同名 .doctor 文件，避免覆盖 DryRun 计划报告
+function Get-WipeDoctorCompanionReportPath {
+    param([string]$ReportPath)
+    if ([string]::IsNullOrWhiteSpace($ReportPath)) { return $null }
+    $leaf = Get-WipeDoctorLeafPath -Path $ReportPath
+    if (-not $leaf) { $leaf = 'PersonalDataWipe-doctor.txt' }
+    $dir = Get-WipeDoctorParentPath -Path $ReportPath
+    $dot = $leaf.LastIndexOf('.')
+    if ($dot -gt 0) {
+        $base = $leaf.Substring(0, $dot)
+        $ext = $leaf.Substring($dot)
+    } else {
+        $base = $leaf
+        $ext = '.txt'
+    }
+    $name = '{0}.doctor{1}' -f $base, $ext
+    if ($dir) { return (Join-Path $dir $name) }
+    return $name
+}
+
+# Doctor 主编排：执行检查 -> 导出报告（可选）-> 打印 -> 返回结果与退出码
+function Invoke-WipeDoctor {
+    [CmdletBinding()]
+    param(
+        [string]$LogPath = '',
+        [string]$ReportPath = '',
+        [switch]$DryRun,
+        [object[]]$Checks = $null,
+        [switch]$NoConsole
+    )
+    $checkList = $Checks
+    if ($null -eq $checkList) {
+        $checkList = @(Get-WipeDoctorChecks -LogPath $LogPath -ReportPath $ReportPath -DryRun:$DryRun)
+    } else {
+        $checkList = @($checkList)
+    }
+    $exported = $null
+    if ($ReportPath) {
+        try {
+            $exported = Export-WipeDoctorReport -Path $ReportPath -Checks $checkList -DryRun:$DryRun
+        } catch {
+            $checkList = @($checkList) + @(New-WipeDoctorCheck -Id 'ReportExport' -Name 'Doctor 报告导出' -Status 'FAIL' `
+                -Actual $_.Exception.Message -Expected '报告可写入 -ReportPath' `
+                -Suggestion '检查 -ReportPath 父目录权限或改用可写路径' -Blocking $false)
+        }
+    }
+    $summary = Get-WipeDoctorSummary -Checks $checkList
+    if (-not $NoConsole) {
+        Write-WipeDoctorConsole -Checks $checkList -Summary $summary -DryRun:$DryRun -ReportPath $exported
+    }
+    return [pscustomobject]@{
+        Checks     = @($checkList)
+        Summary    = $summary
+        ExitCode   = $summary.ExitCode
+        ReportPath = $exported
+    }
 }
 
 # 交互式真实路径输出：直接写控制台，绕开 PowerShell 宿主（避免被 Start-Transcript 记录）；
@@ -1145,6 +1959,7 @@ function Initialize-WipeState {
     $script:TranscriptActive = $false
     $script:TestModeExplicit = $false
     $script:DryRun = [bool]($Options.ContainsKey('DryRun') -and $Options.DryRun)
+    $script:DoctorMode = [bool]($Options.ContainsKey('Doctor') -and $Options.Doctor)
     Reset-DryRunTargets
     Reset-WipePlanCache
     $script:DryRunFullReport = [bool]($Options.ContainsKey('FullReport') -and $Options.FullReport)
@@ -4913,6 +5728,7 @@ function Start-PersonalDataWipe {
         [switch]$Yes,
         [switch]$TestMode,
         [switch]$DryRun,
+        [switch]$Doctor,
         [string]$ReportPath,
         [string[]]$Modules,
         [string[]]$Exclude,
@@ -4950,6 +5766,7 @@ function Invoke-WipeMain {
         [switch]$Yes,
         [switch]$TestMode,
         [switch]$DryRun,
+        [switch]$Doctor,
         [string]$ReportPath,
         [string[]]$Modules,
         [string[]]$Exclude,
@@ -4963,8 +5780,8 @@ function Invoke-WipeMain {
     )
 
     # ---------- 参数组合校验 ----------
-    if ($ReportPath -and -not $DryRun) {
-        Write-Host "[ERROR] -ReportPath 仅与 -DryRun 配合使用（实际清理不生成计划报告）" -ForegroundColor Red
+    if ($ReportPath -and -not $DryRun -and -not $Doctor) {
+        Write-Host "[ERROR] -ReportPath 仅与 -DryRun 或 -Doctor 配合使用（实际清理不生成计划/体检报告）" -ForegroundColor Red
         return (Get-WipeExitCode -PrerequisiteFailed)
     }
     if ($FullReport -and -not $DryRun) {
@@ -5012,7 +5829,7 @@ function Invoke-WipeMain {
     $options = New-WipeOptions -AllUsers:$AllUsers -IncludeOtherDrives:$IncludeOtherDrives `
         -IncludeRemovable:$IncludeRemovable -SystemWide:$SystemWide -SecureErase:$SecureErase `
         -IncludeVss:$IncludeVss -NonInteractive:$NonInteractive -Yes:$Yes `
-        -DryRun:$DryRun -Transcript:$Transcript -NoTranscript:$NoTranscript `
+        -DryRun:$DryRun -Doctor:$Doctor -Transcript:$Transcript -NoTranscript:$NoTranscript `
         -FullReport:$FullReport -MaxReportTargets $MaxReportTargets -ReportPath $ReportPath `
         -PreviewLimit $PreviewLimit -FullPreview:$FullPreview `
         -TestModeEnabled:$resolution.Enabled
@@ -5041,6 +5858,29 @@ function Invoke-WipeMain {
     if ($selectedModules.Count -eq 0) {
         Write-Host "[ERROR] -Modules / -Exclude 过滤后没有可执行的模块" -ForegroundColor Red
         return (Get-WipeExitCode -PrerequisiteFailed)
+    }
+
+    # ---------- Doctor 只读体检（不进入删除流程） ----------
+    # -Doctor 单独使用时：体检后立即返回；-Doctor -DryRun 时：先体检，再继续 DryRun 计划摘要。
+    # Doctor 不要求 -Yes、不弹删除确认、不写 transcript、不写日志，也不改变 DryRun 零副作用语义。
+    $doctorResult = $null
+    if ($Doctor) {
+        $doctorReportPath = $ReportPath
+        if ($doctorReportPath) {
+            try { $doctorReportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($doctorReportPath) }
+            catch { }
+        }
+        if ($DryRun -and $doctorReportPath) {
+            # 避免与 DryRun 计划报告互相覆盖：Doctor 报告写同名 .doctor 文件
+            $doctorReportPath = Get-WipeDoctorCompanionReportPath -ReportPath $doctorReportPath
+        }
+        $doctorResult = Invoke-WipeDoctor -LogPath $logPathInput.Path -ReportPath $doctorReportPath -DryRun:$DryRun
+        if ($DryRun -and $doctorResult.ReportPath) {
+            Write-Host (Protect-WipeText -Text ('   [Doctor] Doctor 报告: {0}' -f $doctorResult.ReportPath)) -ForegroundColor DarkGray
+        }
+        if (-not $DryRun) {
+            return [int]$doctorResult.ExitCode
+        }
     }
 
     # ---------- 管理员校验 ----------
@@ -5448,6 +6288,11 @@ function Invoke-WipeMain {
         Write-Host ""
 
         $exitCode = Get-WipeExitCode -Failed $script:Stats.Failed
+        # -Doctor -DryRun 组合：Doctor 存在 FAIL 时最终退出码仍为 2（不中断 DryRun 只读枚举）
+        if ($doctorResult -and [int]$doctorResult.Summary.Fail -gt 0 -and $exitCode -eq 0) {
+            Write-Host ("[DOCTOR] 存在 {0} 项 FAIL；本次退出码按 2 处理" -f $doctorResult.Summary.Fail) -ForegroundColor Yellow
+            $exitCode = 2
+        }
     } catch {
         # 任何终止错误都必须收敛到 0/2/3/4 契约（此处为 2），并留下错误记录
         Add-ErrorItem -Stage 'Fatal' -Message "未处理的终止错误: $($_.Exception.Message)"
@@ -5491,7 +6336,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         -InvocationName $MyInvocation.InvocationName
     if ($entryRefusal) {
         Write-Host ("[REFUSED] {0}" -f $entryRefusal) -ForegroundColor Red
-        Write-Host "          请显式指定参数（如 -DryRun / -TestMode / -Modules M01），或在控制台中运行 -File。" -ForegroundColor Yellow
+        Write-Host "          请显式指定参数（如 -Doctor / -DryRun / -TestMode / -Modules M01），或在控制台中运行 -File。" -ForegroundColor Yellow
         exit (Get-WipeExitCode -PrerequisiteFailed)
     }
     exit (Start-PersonalDataWipe @PSBoundParameters)

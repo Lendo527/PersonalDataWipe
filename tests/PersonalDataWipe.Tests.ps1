@@ -710,8 +710,8 @@ Describe 'DryRun 计划模式' {
         $text | Should -Match '请勿外发'
     }
 
-    It 'Start 入口声明 -ReportPath 仅与 -DryRun 配合' {
-        $script:SourceText | Should -Match 'ReportPath 仅与 -DryRun 配合'
+    It 'Start 入口声明 -ReportPath 仅与 -DryRun / -Doctor 配合' {
+        $script:SourceText | Should -Match 'ReportPath 仅与 -DryRun 或 -Doctor 配合'
     }
 
     It '运行模式文本区分 dry-run / test-mode / 组合' {
