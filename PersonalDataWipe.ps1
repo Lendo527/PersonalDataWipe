@@ -45,10 +45,10 @@
     删除卷影副本（vssadmin delete shadows）。需二次确认；测试模式跳过。
 
 .PARAMETER NonInteractive
-    不进行任何交互（不 Read-Host、不 pause）。必须同时指定 -Yes，否则直接退出。
+    不进行任何交互（不 Read-Host、不 pause、不使用 R/V）。必须同时指定 -Yes，否则直接退出。
 
 .PARAMETER Yes
-    跳过开始前的 Y/N 确认。
+    跳过开始前的 Y/N 确认；只打印汇总与风险标签，不提示、不显示真实路径。
 
 .PARAMETER TestMode
     强制进入测试模式（等价于 WIPE_TEST_MODE=1）。
@@ -92,7 +92,8 @@
     超出时打印「其余 N 项，使用 -FullPreview 查看」。
 
 .PARAMETER FullPreview
-    确认页不限条数，并显示原始路径（含用户名/机器名）。默认预览按日志口径脱敏。
+    确认页不限条数，并直接显示原始路径（含用户名/机器名）。默认预览按日志口径脱敏。
+    交互式 Y/N 提示处也可临时按 R 切换真实路径、V <序号> 查看单项，均只影响当前屏幕。
 
 .PARAMETER LogPath
     自定义日志路径。默认写入 %ProgramData%\PersonalDataWipe\Logs，
@@ -142,7 +143,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.5.1"
+$script:Version = "2.6.0"
 $script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -544,32 +545,88 @@ function Test-WipeEntryAllowed {
     return $null
 }
 
+# 交互式真实路径输出：直接写控制台，绕开 PowerShell 宿主（避免被 Start-Transcript 记录）；
+# 宿主不支持 Console 时退回 Write-Host，保持可见性。
+function Write-WipeRawLine {
+    param([string]$Text)
+    try {
+        [Console]::WriteLine($Text)
+    } catch {
+        Write-Host $Text
+    }
+}
+
 # 开始前的确认判定（纯函数，可注入 Read-Host 以便测试 EOF）
 # 返回：proceed / cancelled / eof / non-interactive-no-confirm
+# 交互扩展（v2.6.0）：R 切换当前屏幕的真实路径，V <序号> 查看单项真实路径；
+# 两者都只写入屏幕（默认绕过 transcript），不修改计划对象、不写报告/日志。
 function Resolve-WipeConfirmation {
     param(
         [bool]$DryRun = $false,
         [bool]$TestMode = $false,
         [bool]$AutoConfirm = $false,
         [bool]$NonInteractive = $false,
-        [scriptblock]$ReadHostAction = $null
+        [scriptblock]$ReadHostAction = $null,
+        [object]$Plan = $null,
+        [int]$PreviewLimit = 50,
+        [switch]$FullPreview,
+        [scriptblock]$RawWriter = $null
     )
     if ($DryRun -or $TestMode -or $AutoConfirm) { return 'proceed' }
     if ($NonInteractive) { return 'non-interactive-no-confirm' }
-    $answer = $null
-    try {
-        if ($ReadHostAction) {
-            $answer = & $ReadHostAction
-        } else {
-            $answer = Read-Host "确认执行以上全部清理？(Y/N)"
-        }
-    } catch {
-        # stdin EOF / 宿主不支持 Read-Host：不向上抛裸异常，按取消处理
+    $revealPaths = $false
+    while ($true) {
         $answer = $null
+        try {
+            if ($ReadHostAction) {
+                $answer = & $ReadHostAction
+            } else {
+                $answer = Read-Host "确认执行以上全部清理？(Y/N；R 切换真实路径；V <序号> 查看单项真实路径)"
+            }
+        } catch {
+            # stdin EOF / 宿主不支持 Read-Host：不向上抛裸异常，按取消处理
+            $answer = $null
+        }
+        if ($null -eq $answer -or [string]::IsNullOrWhiteSpace([string]$answer)) { return 'eof' }
+        $trimmed = ([string]$answer).Trim()
+        if ($trimmed -match '^(?i)Y$') { return 'proceed' }
+        if ($trimmed -match '^(?i)N$') { return 'cancelled' }
+        if ($trimmed -match '^(?i)R$') {
+            if (-not $Plan) {
+                Write-Host '  当前没有可切换的计划对象' -ForegroundColor Yellow
+                continue
+            }
+            if ($FullPreview) {
+                Write-Host '  [R] 已由 -FullPreview 显示原始路径，无需切换；V <序号> 仍可查看单项' -ForegroundColor Yellow
+                continue
+            }
+            $revealPaths = -not $revealPaths
+            $previewLines = @(Format-WipePlanPreview -Plan $Plan -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -RevealPaths:$revealPaths)
+            foreach ($previewLine in $previewLines) {
+                if ($RawWriter) { & $RawWriter $previewLine } else { Write-WipeRawLine -Text $previewLine }
+            }
+            if ($revealPaths) {
+                Write-Host '  [R] 已切换为原始路径：仅当前屏幕，不写入报告/日志；再次按 R 恢复脱敏' -ForegroundColor Yellow
+            } else {
+                Write-Host '  [R] 已切换回脱敏路径' -ForegroundColor Yellow
+            }
+            continue
+        }
+        if ($trimmed -match '^(?i)V\s+(\d+)$') {
+            $requestedIndex = [int]$Matches[1]
+            $displayItems = @(Get-WipePlanDisplayItems -Plan $Plan)
+            if ($Plan -and $requestedIndex -ge 1 -and $requestedIndex -le $displayItems.Count) {
+                $rawLine = Format-WipePlanTargetLine -Item $displayItems[$requestedIndex - 1] -FullPreview -Index $requestedIndex
+                if ($RawWriter) { & $RawWriter $rawLine } else { Write-WipeRawLine -Text $rawLine }
+            } else {
+                $upper = if ($displayItems.Count -gt 0) { [string]$displayItems.Count } else { '0' }
+                Write-Host ("  未找到序号 {0}（可用 1 到 {1}；序号见目标行 #N）" -f $requestedIndex, $upper) -ForegroundColor Yellow
+            }
+            continue
+        }
+        Write-Host '  无法识别的输入：按取消处理（Y 执行 / N 取消；R 切换真实路径；V <序号> 查看单项）' -ForegroundColor Yellow
+        return 'cancelled'
     }
-    if ($null -eq $answer -or [string]::IsNullOrWhiteSpace([string]$answer)) { return 'eof' }
-    if ([string]$answer.Trim().ToUpperInvariant() -eq 'Y') { return 'proceed' }
-    return 'cancelled'
 }
 
 # 实际可写日志路径（有副作用：创建目录 + 写探针），失败时依次回退
@@ -1262,405 +1319,417 @@ function Get-DryRunModuleSummary {
 # 仍由各 Invoke-Mxx 中的 Remove-PathSafe / Remove-RegistryKey 决定；
 # tests 中的一致性用例会校验目录与模块内字面量目标不漂移。
 # 占位符：%VAR% 由环境变量展开，{SID} 由当前用户 SID 展开。
+#
+# 展示元数据（v2.6.0，只影响确认页，不参与删除）：
+#   Unit  - 删除单位：整目录 / 逐项 / 单文件 / 注册表键 / 注册表值 / 服务 / 命令 / 通配符
+#   Group - 稳定 Stage 分组（临时文件 / 浏览器 / 远程与凭据 / 开发工具 / 系统与日志 / 应用与包）
+#   Risk  - 静态风险标签：敏感 / 不可恢复 / 需管理员 / 常规
+# 运行时状态标签（链接 / 作用域外 / 受保护 / 未枚举 / 截断）由计划项状态推导，
+# 不从路径字符串猜测。每个模块至少有一个风险标签，无特殊风险时显式标为「常规」。
 $script:WipePlanCatalog = [ordered]@{
     'M01' = @(
-        @{ Kind = 'children'; Path = '%TEMP%'; Stage = 'M01 Temp' }
-        @{ Kind = 'children'; Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M01 Temp' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db'; Stage = 'M01 Temp' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache_*.db'; Stage = 'M01 Temp' }
-        @{ Path = '%LOCALAPPDATA%\IconCache.db'; Stage = 'M01 Temp' }
+        @{ Kind = 'children'; Path = '%TEMP%'; Stage = 'M01 Temp'; Unit = '逐项'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'children'; Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M01 Temp'; Unit = '逐项'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db'; Stage = 'M01 Temp'; Unit = '通配符'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache_*.db'; Stage = 'M01 Temp'; Unit = '通配符'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\IconCache.db'; Stage = 'M01 Temp'; Unit = '单文件'; Group = '临时文件'; Risk = @('常规') }
     )
     'M02' = @(
-        @{ Kind = 'dynamic'; Path = '%SystemDrive%\$Recycle.Bin'; Action = 'ClearRecycleBin'; Stage = 'M02 RecycleBin'; Detail = '按盘符动态枚举回收站（其他盘需 -IncludeOtherDrives，可移动盘需 -IncludeRemovable）' }
+        @{ Kind = 'dynamic'; Path = '%SystemDrive%\$Recycle.Bin'; Action = 'ClearRecycleBin'; Stage = 'M02 RecycleBin'; Detail = '按盘符动态枚举回收站（其他盘需 -IncludeOtherDrives，可移动盘需 -IncludeRemovable）'; Unit = '逐项'; Group = '临时文件'; Risk = @('不可恢复') }
     )
     'M03' = @(
-        @{ Path = '%APPDATA%\Microsoft\Windows\Recent'; Stage = 'M03 Recent' }
-        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations'; Stage = 'M03 Recent' }
-        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\CustomDestinations'; Stage = 'M03 Recent' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M03 Cache' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\History'; Stage = 'M03 Cache' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\Clipboard'; Stage = 'M03 Clipboard' }
-        @{ Kind = 'command'; Path = '剪贴板内容'; Action = 'ClearClipboard'; Stage = 'M03 Clipboard' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Word\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Excel\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\PowerPoint\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Word\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Excel\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\PowerPoint\File MRU'; Stage = 'M03 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoComplete'; Stage = 'M03 AutoC' }
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent'; Stage = 'M03 Recent'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations'; Stage = 'M03 Recent'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Microsoft\Windows\Recent\CustomDestinations'; Stage = 'M03 Recent'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\INetCache'; Stage = 'M03 Cache'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\History'; Stage = 'M03 Cache'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\Clipboard'; Stage = 'M03 Clipboard'; Unit = '整目录'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'command'; Path = '剪贴板内容'; Action = 'ClearClipboard'; Stage = 'M03 Clipboard'; Unit = '命令'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Word\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Excel\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\PowerPoint\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Word\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Excel\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\PowerPoint\File MRU'; Stage = 'M03 Office'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoComplete'; Stage = 'M03 AutoC'; Unit = '注册表键'; Group = '临时文件'; Risk = @('常规') }
     )
     'M04' = @(
-        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine' }
-        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine' }
-        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine' }
-        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'; Stage = 'M04 RunMRU' }
-        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm' }
-        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm' }
-        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.ScreenSketch_8wekyb3d8bbwe\LocalState'; Stage = 'M04 SnipSketch' }
-        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\profile.ps1'; Stage = 'M04 Profile' }
-        @{ Path = '%USERPROFILE%\Documents\PowerShell\profile.ps1'; Stage = 'M04 Profile' }
-        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile' }
-        @{ Path = '%USERPROFILE%\Documents\PowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile' }
-        @{ Path = '%USERPROFILE%\.python_history'; Stage = 'M04 Profile' }
+        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt'; Stage = 'M04 PSReadLine'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Microsoft\PowerShell\PSReadLine\Visual Studio Code_host_history.txt'; Stage = 'M04 PSReadLine'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'; Stage = 'M04 RunMRU'; Unit = '注册表键'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm'; Unit = '整目录'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState'; Stage = 'M04 WinTerm'; Unit = '整目录'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Packages\Microsoft.ScreenSketch_8wekyb3d8bbwe\LocalState'; Stage = 'M04 SnipSketch'; Unit = '整目录'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\profile.ps1'; Stage = 'M04 Profile'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Documents\PowerShell\profile.ps1'; Stage = 'M04 Profile'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Documents\PowerShell\Microsoft.PowerShell_profile.ps1'; Stage = 'M04 Profile'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.python_history'; Stage = 'M04 Profile'; Unit = '单文件'; Group = '临时文件'; Risk = @('敏感') }
     )
     'M05' = @(
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\DownloadManager'; Stage = 'M05 IDM' }
-        @{ Path = '%APPDATA%\Thunder'; Stage = 'M05 Thunder' }
-        @{ Path = '%APPDATA%\Thunder Network'; Stage = 'M05 Thunder' }
-        @{ Path = '%LOCALAPPDATA%\Thunder'; Stage = 'M05 Thunder' }
-        @{ Path = '%ProgramData%\Thunder Network'; Stage = 'M05 Thunder' }
-        @{ Path = '%APPDATA%\qBittorrent\qBittorrent.ini'; Stage = 'M05 BT' }
-        @{ Path = '%APPDATA%\qBittorrent\qBittorrent-data.ini'; Stage = 'M05 BT' }
-        @{ Path = '%APPDATA%\uTorrent'; Stage = 'M05 BT' }
-        @{ Path = '%APPDATA%\BitTorrent'; Stage = 'M05 BT' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\DownloadManager'; Stage = 'M05 IDM'; Unit = '注册表键'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Thunder'; Stage = 'M05 Thunder'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Thunder Network'; Stage = 'M05 Thunder'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Thunder'; Stage = 'M05 Thunder'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%ProgramData%\Thunder Network'; Stage = 'M05 Thunder'; Unit = '整目录'; Group = '应用与包'; Risk = @('需管理员') }
+        @{ Path = '%APPDATA%\qBittorrent\qBittorrent.ini'; Stage = 'M05 BT'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\qBittorrent\qBittorrent-data.ini'; Stage = 'M05 BT'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\uTorrent'; Stage = 'M05 BT'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\BitTorrent'; Stage = 'M05 BT'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
     )
     'M06' = @(
-        @{ Path = '%APPDATA%\Snipaste'; Stage = 'M06 Screenshot' }
-        @{ Path = '%APPDATA%\ShareX'; Stage = 'M06 Screenshot' }
-        @{ Path = '%APPDATA%\Everything\Everything.ini'; Stage = 'M06 Everything' }
-        @{ Path = '%LOCALAPPDATA%\Everything'; Stage = 'M06 Everything' }
-        @{ Path = '%APPDATA%\Listary'; Stage = 'M06 Listary' }
-        @{ Path = '%LOCALAPPDATA%\Listary'; Stage = 'M06 Listary' }
+        @{ Path = '%APPDATA%\Snipaste'; Stage = 'M06 Screenshot'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\ShareX'; Stage = 'M06 Screenshot'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Everything\Everything.ini'; Stage = 'M06 Everything'; Unit = '单文件'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Everything'; Stage = 'M06 Everything'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Listary'; Stage = 'M06 Listary'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Listary'; Stage = 'M06 Listary'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
     )
     'M07' = @(
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data'; Stage = 'M07 Edge' }
-        @{ Path = '%LOCALAPPDATA%\Google\Chrome\User Data'; Stage = 'M07 Chrome' }
-        @{ Path = '%APPDATA%\Mozilla\Firefox\Profiles'; Stage = 'M07 Firefox' }
-        @{ Path = '%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data'; Stage = 'M07 Brave' }
-        @{ Path = '%APPDATA%\Opera Software\Opera Stable'; Stage = 'M07 Opera' }
-        @{ Path = '%LOCALAPPDATA%\Vivaldi\User Data'; Stage = 'M07 Vivaldi' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Edge\Profiles'; Stage = 'M07 Edge' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data - Recreate'; Stage = 'M07 Edge' }
-        @{ Path = '%APPDATA%\Mozilla\Firefox\profiles.ini'; Stage = 'M07 Firefox' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data'; Stage = 'M07 Edge'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Google\Chrome\User Data'; Stage = 'M07 Chrome'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Mozilla\Firefox\Profiles'; Stage = 'M07 Firefox'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data'; Stage = 'M07 Brave'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Opera Software\Opera Stable'; Stage = 'M07 Opera'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Vivaldi\User Data'; Stage = 'M07 Vivaldi'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Edge\Profiles'; Stage = 'M07 Edge'; Unit = '注册表键'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Edge\User Data - Recreate'; Stage = 'M07 Edge'; Unit = '整目录'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Mozilla\Firefox\profiles.ini'; Stage = 'M07 Firefox'; Unit = '单文件'; Group = '浏览器'; Risk = @('敏感', '不可恢复') }
     )
     'M08' = @(
-        @{ Path = '%USERPROFILE%\Documents\Tencent Files'; Stage = 'M08 QQ' }
-        @{ Path = '%APPDATA%\Tencent\QQ'; Stage = 'M08 QQ' }
-        @{ Path = '%LOCALAPPDATA%\Tencent\QQ'; Stage = 'M08 QQ' }
-        @{ Path = '%USERPROFILE%\Documents\WeChat Files'; Stage = 'M08 WeChat' }
-        @{ Path = '%APPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat' }
-        @{ Path = '%LOCALAPPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat' }
-        @{ Path = '%USERPROFILE%\Documents\WXWork'; Stage = 'M08 WXWork' }
-        @{ Path = '%APPDATA%\Tencent\WXWork'; Stage = 'M08 WXWork' }
-        @{ Path = '%APPDATA%\Telegram Desktop'; Stage = 'M08 Telegram' }
-        @{ Path = '%LOCALAPPDATA%\Telegram Desktop'; Stage = 'M08 Telegram' }
-        @{ Path = '%APPDATA%\discord'; Stage = 'M08 Discord' }
-        @{ Path = '%LOCALAPPDATA%\discord'; Stage = 'M08 Discord' }
-        @{ Path = '%APPDATA%\Slack'; Stage = 'M08 Slack' }
-        @{ Path = '%LOCALAPPDATA%\Slack'; Stage = 'M08 Slack' }
-        @{ Path = '%APPDATA%\DingTalk'; Stage = 'M08 WorkIM' }
-        @{ Path = '%LOCALAPPDATA%\DingTalk'; Stage = 'M08 WorkIM' }
-        @{ Path = '%APPDATA%\Lark'; Stage = 'M08 WorkIM' }
-        @{ Path = '%LOCALAPPDATA%\Lark'; Stage = 'M08 WorkIM' }
-        @{ Path = '%APPDATA%\Feishu'; Stage = 'M08 WorkIM' }
+        @{ Path = '%USERPROFILE%\Documents\Tencent Files'; Stage = 'M08 QQ'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Tencent\QQ'; Stage = 'M08 QQ'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Tencent\QQ'; Stage = 'M08 QQ'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%USERPROFILE%\Documents\WeChat Files'; Stage = 'M08 WeChat'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Tencent\WeChat'; Stage = 'M08 WeChat'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%USERPROFILE%\Documents\WXWork'; Stage = 'M08 WXWork'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Tencent\WXWork'; Stage = 'M08 WXWork'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Telegram Desktop'; Stage = 'M08 Telegram'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Telegram Desktop'; Stage = 'M08 Telegram'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\discord'; Stage = 'M08 Discord'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\discord'; Stage = 'M08 Discord'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Slack'; Stage = 'M08 Slack'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Slack'; Stage = 'M08 Slack'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\DingTalk'; Stage = 'M08 WorkIM'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\DingTalk'; Stage = 'M08 WorkIM'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Lark'; Stage = 'M08 WorkIM'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Lark'; Stage = 'M08 WorkIM'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Feishu'; Stage = 'M08 WorkIM'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
     )
     'M09' = @(
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook' }
-        @{ Path = '%APPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook' }
-        @{ Path = '%APPDATA%\Thunderbird\Profiles'; Stage = 'M09 Thunderbird' }
-        @{ Path = '%APPDATA%\Thunderbird\profiles.ini'; Stage = 'M09 Thunderbird' }
-        @{ Path = '%APPDATA%\Thunderbird\registry.dat'; Stage = 'M09 Thunderbird' }
-        @{ Path = '%APPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail' }
-        @{ Path = '%LOCALAPPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail' }
-        @{ Path = '%APPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail' }
-        @{ Path = '%LOCALAPPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail' }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Microsoft\Outlook'; Stage = 'M09 Outlook'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Thunderbird\Profiles'; Stage = 'M09 Thunderbird'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Thunderbird\profiles.ini'; Stage = 'M09 Thunderbird'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Thunderbird\registry.dat'; Stage = 'M09 Thunderbird'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Tencent\Foxmail'; Stage = 'M09 Foxmail'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\NetEase\MailMaster'; Stage = 'M09 NetEaseMail'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感', '不可恢复') }
     )
     'M10' = @(
-        @{ Path = '%USERPROFILE%\Documents\BaiduNetdiskDownload'; Stage = 'M10 Baidu' }
-        @{ Path = '%APPDATA%\baidu\BaiduNetdisk'; Stage = 'M10 Baidu' }
-        @{ Path = '%LOCALAPPDATA%\BaiduNetdisk'; Stage = 'M10 Baidu' }
-        @{ Path = '%LOCALAPPDATA%\Nutstore'; Stage = 'M10 Nutstore' }
-        @{ Path = '%APPDATA%\Nutstore'; Stage = 'M10 Nutstore' }
-        @{ Path = '%USERPROFILE%\Documents\Nutstore Files'; Stage = 'M10 Nutstore' }
-        @{ Path = '%USERPROFILE%\Dropbox'; Stage = 'M10 Dropbox' }
-        @{ Path = '%APPDATA%\Dropbox'; Stage = 'M10 Dropbox' }
-        @{ Path = '%LOCALAPPDATA%\Dropbox'; Stage = 'M10 Dropbox' }
-        @{ Path = '%APPDATA%\alibaba'; Stage = 'M10 Aliyun' }
-        @{ Path = '%LOCALAPPDATA%\AliyunDrive'; Stage = 'M10 Aliyun' }
-        @{ Path = '%LOCALAPPDATA%\aDrive'; Stage = 'M10 Aliyun' }
+        @{ Path = '%USERPROFILE%\Documents\BaiduNetdiskDownload'; Stage = 'M10 Baidu'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\baidu\BaiduNetdisk'; Stage = 'M10 Baidu'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\BaiduNetdisk'; Stage = 'M10 Baidu'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Nutstore'; Stage = 'M10 Nutstore'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Nutstore'; Stage = 'M10 Nutstore'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Documents\Nutstore Files'; Stage = 'M10 Nutstore'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\Dropbox'; Stage = 'M10 Dropbox'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Dropbox'; Stage = 'M10 Dropbox'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Dropbox'; Stage = 'M10 Dropbox'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\alibaba'; Stage = 'M10 Aliyun'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\AliyunDrive'; Stage = 'M10 Aliyun'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\aDrive'; Stage = 'M10 Aliyun'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
     )
     'M11' = @(
-        @{ Path = '%APPDATA%\Zoom'; Stage = 'M11 Zoom' }
-        @{ Path = '%LOCALAPPDATA%\Zoom'; Stage = 'M11 Zoom' }
-        @{ Path = '%APPDATA%\Microsoft\Teams\Cache'; Stage = 'M11 Teams' }
-        @{ Path = '%APPDATA%\Microsoft\Teams\GPUCache'; Stage = 'M11 Teams' }
-        @{ Path = '%APPDATA%\Microsoft\Teams\Local Storage'; Stage = 'M11 Teams' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\Microsoft\Teams'; Stage = 'M11 MSTeams' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\LBStorage'; Stage = 'M11 MSTeams' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\AC'; Stage = 'M11 MSTeams' }
-        @{ Path = '%APPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet' }
-        @{ Path = '%LOCALAPPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet' }
-        @{ Path = '%APPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx' }
-        @{ Path = '%LOCALAPPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx' }
-        @{ Path = '%APPDATA%\obs-studio'; Stage = 'M11 OBS' }
-        @{ Path = '%APPDATA%\OBS'; Stage = 'M11 OBS' }
+        @{ Path = '%APPDATA%\Zoom'; Stage = 'M11 Zoom'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Zoom'; Stage = 'M11 Zoom'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Microsoft\Teams\Cache'; Stage = 'M11 Teams'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Microsoft\Teams\GPUCache'; Stage = 'M11 Teams'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Microsoft\Teams\Local Storage'; Stage = 'M11 Teams'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\Microsoft\Teams'; Stage = 'M11 MSTeams'; Unit = '通配符'; Group = '应用与包'; Risk = @('常规') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\LocalCache\LBStorage'; Stage = 'M11 MSTeams'; Unit = '通配符'; Group = '应用与包'; Risk = @('常规') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\MSTeams_*\AC'; Stage = 'M11 MSTeams'; Unit = '通配符'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Tencent\WeMeet'; Stage = 'M11 WeMeet'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Cisco\WebEx'; Stage = 'M11 WebEx'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\obs-studio'; Stage = 'M11 OBS'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\OBS'; Stage = 'M11 OBS'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
     )
     'M12' = @(
-        @{ Path = '%APPDATA%\obsidian'; Stage = 'M12 Obsidian' }
-        @{ Path = '%APPDATA%\Obsidian'; Stage = 'M12 Obsidian' }
-        @{ Path = '%APPDATA%\Notion'; Stage = 'M12 Notion' }
-        @{ Path = '%LOCALAPPDATA%\Notion'; Stage = 'M12 Notion' }
-        @{ Path = '%APPDATA%\Evernote'; Stage = 'M12 Evernote' }
-        @{ Path = '%LOCALAPPDATA%\Evernote'; Stage = 'M12 Evernote' }
-        @{ Path = '%USERPROFILE%\Documents\Evernote'; Stage = 'M12 Evernote' }
-        @{ Path = '%APPDATA%\WizNote'; Stage = 'M12 WizNote' }
-        @{ Path = '%LOCALAPPDATA%\WizNote'; Stage = 'M12 WizNote' }
+        @{ Path = '%APPDATA%\obsidian'; Stage = 'M12 Obsidian'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Obsidian'; Stage = 'M12 Obsidian'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Notion'; Stage = 'M12 Notion'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Notion'; Stage = 'M12 Notion'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Evernote'; Stage = 'M12 Evernote'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Evernote'; Stage = 'M12 Evernote'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%USERPROFILE%\Documents\Evernote'; Stage = 'M12 Evernote'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\WizNote'; Stage = 'M12 WizNote'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\WizNote'; Stage = 'M12 WizNote'; Unit = '整目录'; Group = '应用与包'; Risk = @('不可恢复') }
     )
     'M13' = @(
-        @{ Path = '%APPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd' }
-        @{ Path = '%LOCALAPPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd' }
-        @{ Path = '%APPDATA%\Sticky Password'; Stage = 'M13 StickyPwd' }
-        @{ Path = '%LOCALAPPDATA%\Sticky Password'; Stage = 'M13 StickyPwd' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Lamantine'; Stage = 'M13 StickyPwd' }
-        @{ Path = '%APPDATA%\1Password'; Stage = 'M13 1Password' }
-        @{ Path = '%LOCALAPPDATA%\1Password'; Stage = 'M13 1Password' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\AgileBits.1Password_*'; Stage = 'M13 1Password' }
-        @{ Path = '%APPDATA%\Bitwarden'; Stage = 'M13 Bitwarden' }
-        @{ Path = '%LOCALAPPDATA%\Bitwarden'; Stage = 'M13 Bitwarden' }
-        @{ Path = '%APPDATA%\KeePass'; Stage = 'M13 KeePass' }
-        @{ Path = '%APPDATA%\KeePassXC'; Stage = 'M13 KeePass' }
-        @{ Path = '%LOCALAPPDATA%\KeePassXC'; Stage = 'M13 KeePass' }
-        @{ Path = '%LOCALAPPDATA%\LastPass'; Stage = 'M13 LastPass' }
+        @{ Path = '%APPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Lamantine\Sticky Password'; Stage = 'M13 StickyPwd'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Sticky Password'; Stage = 'M13 StickyPwd'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Sticky Password'; Stage = 'M13 StickyPwd'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Lamantine'; Stage = 'M13 StickyPwd'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\1Password'; Stage = 'M13 1Password'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\1Password'; Stage = 'M13 1Password'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\AgileBits.1Password_*'; Stage = 'M13 1Password'; Unit = '通配符'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Bitwarden'; Stage = 'M13 Bitwarden'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Bitwarden'; Stage = 'M13 Bitwarden'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\KeePass'; Stage = 'M13 KeePass'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\KeePassXC'; Stage = 'M13 KeePass'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\KeePassXC'; Stage = 'M13 KeePass'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\LastPass'; Stage = 'M13 LastPass'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
     )
     'M14' = @(
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NaviCat'; Stage = 'M14 Navicat' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NavicatPremium'; Stage = 'M14 Navicat' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\Navicat'; Stage = 'M14 Navicat' }
-        @{ Kind = 'children'; Path = '%APPDATA%\PremiumSoft'; Stage = 'M14 Navicat' }
-        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver'; Stage = 'M14 DBeaver' }
-        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver-credentials.json'; Stage = 'M14 DBeaver' }
-        @{ Path = '%APPDATA%\DBeaverData\credentials-config.json'; Stage = 'M14 DBeaver' }
-        @{ Path = '%APPDATA%\DBeaverData\workspace6\.metadata'; Stage = 'M14 DBeaver' }
-        @{ Path = '%APPDATA%\Microsoft\SQL Server Management Studio'; Stage = 'M14 SSMS' }
-        @{ Kind = 'dynamic'; Path = 'HKCU:\Software\Microsoft\SQL Server Management Studio\*\*'; Action = 'DeleteRegistryKey'; Stage = 'M14 SSMS'; Detail = '按 Server/Connection 子键只读枚举' }
-        @{ Path = '%APPDATA%\MySQL\Workbench'; Stage = 'M14 MySQLWB' }
-        @{ Path = '%APPDATA%\Redis Desktop Manager'; Stage = 'M14 NoSQL' }
-        @{ Path = '%APPDATA%\RedisInsight'; Stage = 'M14 NoSQL' }
-        @{ Path = '%USERPROFILE%\.redisinsight'; Stage = 'M14 NoSQL' }
-        @{ Path = '%APPDATA%\3T Software Labs'; Stage = 'M14 NoSQL' }
-        @{ Path = '%APPDATA%\Robomongo'; Stage = 'M14 NoSQL' }
-        @{ Path = '%LOCALAPPDATA%\Robomongo'; Stage = 'M14 NoSQL' }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NaviCat'; Stage = 'M14 Navicat'; Unit = '注册表键'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\NavicatPremium'; Stage = 'M14 Navicat'; Unit = '注册表键'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\PremiumSoft\Navicat'; Stage = 'M14 Navicat'; Unit = '注册表键'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'children'; Path = '%APPDATA%\PremiumSoft'; Stage = 'M14 Navicat'; Unit = '逐项'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver'; Stage = 'M14 DBeaver'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\General\.dbeaver-credentials.json'; Stage = 'M14 DBeaver'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\DBeaverData\credentials-config.json'; Stage = 'M14 DBeaver'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\DBeaverData\workspace6\.metadata'; Stage = 'M14 DBeaver'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Microsoft\SQL Server Management Studio'; Stage = 'M14 SSMS'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'dynamic'; Path = 'HKCU:\Software\Microsoft\SQL Server Management Studio\*\*'; Action = 'DeleteRegistryKey'; Stage = 'M14 SSMS'; Detail = '按 Server/Connection 子键只读枚举'; Unit = '注册表键'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\MySQL\Workbench'; Stage = 'M14 MySQLWB'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Redis Desktop Manager'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\RedisInsight'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.redisinsight'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\3T Software Labs'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Robomongo'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Robomongo'; Stage = 'M14 NoSQL'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
     )
     'M15' = @(
-        @{ Kind = 'children'; Path = '%USERPROFILE%\.ssh'; Stage = 'M15 SSH' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\Sessions'; Stage = 'M15 PuTTY' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\SshHostKeys'; Stage = 'M15 PuTTY' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTYJumper\Sessions'; Stage = 'M15 PuTTY' }
-        @{ Path = '%APPDATA%\WinSCP.ini'; Stage = 'M15 WinSCP' }
-        @{ Path = '%APPDATA%\WinSCP\WinSCP.ini'; Stage = 'M15 WinSCP' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Martin Prikryl\WinSCP 2'; Stage = 'M15 WinSCP' }
-        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MobaXterm.ini'; Stage = 'M15 MobaXterm' }
-        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MxtSessions.ini'; Stage = 'M15 MobaXterm' }
-        @{ Path = '%APPDATA%\MobaXterm'; Stage = 'M15 MobaXterm' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Default'; Stage = 'M15 RDP' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Servers'; Stage = 'M15 RDP' }
-        @{ Path = '%APPDATA%\TeamViewer'; Stage = 'M15 TV' }
-        @{ Path = '%LOCALAPPDATA%\TeamViewer'; Stage = 'M15 TV' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\TeamViewer'; Stage = 'M15 TV' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Wow6432Node\TeamViewer'; Stage = 'M15 TV' }
-        @{ Path = '%APPDATA%\AnyDesk'; Stage = 'M15 AnyDesk' }
-        @{ Path = '%LOCALAPPDATA%\AnyDesk'; Stage = 'M15 AnyDesk' }
-        @{ Path = '%ProgramData%\AnyDesk'; Stage = 'M15 AnyDesk' }
-        @{ Path = '%APPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
-        @{ Path = '%LOCALAPPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
-        @{ Path = '%ProgramData%\Oray\SunloginClient'; Stage = 'M15 Sunlogin' }
-        @{ Path = '%APPDATA%\ToDesk'; Stage = 'M15 ToDesk' }
-        @{ Path = '%LOCALAPPDATA%\ToDesk'; Stage = 'M15 ToDesk' }
-        @{ Path = '%ProgramData%\ToDesk'; Stage = 'M15 ToDesk' }
-        @{ Path = '%APPDATA%\RustDesk'; Stage = 'M15 RustDesk' }
-        @{ Path = '%LOCALAPPDATA%\RustDesk'; Stage = 'M15 RustDesk' }
-        @{ Path = '%ProgramData%\RustDesk'; Stage = 'M15 RustDesk' }
-        @{ Path = '%APPDATA%\FileZilla\recentservers.xml'; Stage = 'M15 FileZilla' }
-        @{ Path = '%APPDATA%\FileZilla\sitemanager.xml'; Stage = 'M15 FileZilla' }
-        @{ Path = '%APPDATA%\FileZilla\filezilla.xml'; Stage = 'M15 FileZilla' }
+        @{ Kind = 'children'; Path = '%USERPROFILE%\.ssh'; Stage = 'M15 SSH'; Unit = '逐项'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\Sessions'; Stage = 'M15 PuTTY'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTY\SshHostKeys'; Stage = 'M15 PuTTY'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\SimonTatham\PuTTYJumper\Sessions'; Stage = 'M15 PuTTY'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\WinSCP.ini'; Stage = 'M15 WinSCP'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\WinSCP\WinSCP.ini'; Stage = 'M15 WinSCP'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Martin Prikryl\WinSCP 2'; Stage = 'M15 WinSCP'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MobaXterm.ini'; Stage = 'M15 MobaXterm'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\Documents\MobaXterm\MxtSessions.ini'; Stage = 'M15 MobaXterm'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\MobaXterm'; Stage = 'M15 MobaXterm'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Default'; Stage = 'M15 RDP'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Terminal Server Client\Servers'; Stage = 'M15 RDP'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\TeamViewer'; Stage = 'M15 TV'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\TeamViewer'; Stage = 'M15 TV'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\TeamViewer'; Stage = 'M15 TV'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Wow6432Node\TeamViewer'; Stage = 'M15 TV'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\AnyDesk'; Stage = 'M15 AnyDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\AnyDesk'; Stage = 'M15 AnyDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramData%\AnyDesk'; Stage = 'M15 AnyDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%APPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Oray\SunloginClient'; Stage = 'M15 Sunlogin'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramData%\Oray\SunloginClient'; Stage = 'M15 Sunlogin'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%APPDATA%\ToDesk'; Stage = 'M15 ToDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\ToDesk'; Stage = 'M15 ToDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramData%\ToDesk'; Stage = 'M15 ToDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%APPDATA%\RustDesk'; Stage = 'M15 RustDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\RustDesk'; Stage = 'M15 RustDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramData%\RustDesk'; Stage = 'M15 RustDesk'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%APPDATA%\FileZilla\recentservers.xml'; Stage = 'M15 FileZilla'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\FileZilla\sitemanager.xml'; Stage = 'M15 FileZilla'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\FileZilla\filezilla.xml'; Stage = 'M15 FileZilla'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
     )
     'M16' = @(
-        @{ Path = '%APPDATA%\UnityHub'; Stage = 'M16 Unity' }
-        @{ Path = '%APPDATA%\UnityHub-Secondary'; Stage = 'M16 Unity' }
-        @{ Path = '%USERPROFILE%\.unity'; Stage = 'M16 Unity' }
-        @{ Path = '%LOCALAPPDATA%\Unity'; Stage = 'M16 Unity' }
-        @{ Path = '%ProgramData%\Unity'; Stage = 'M16 Unity' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Unity Technologies'; Stage = 'M16 Unity' }
-        @{ Path = '%APPDATA%\Steam'; Stage = 'M16 Steam' }
-        @{ Path = '%LOCALAPPDATA%\Steam'; Stage = 'M16 Steam' }
-        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\config'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'SteamPath 来自 HKCU\Software\Valve\Steam（只读）' }
-        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\steamapps\loginusers.vdf'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'Steam 登录账户文件' }
-        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\ssfn*'; Action = 'DeletePathWildcard'; Stage = 'M16 Steam'; Detail = 'Steam 令牌文件（通配符）' }
-        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Config'; Stage = 'M16 Epic' }
-        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Logs'; Stage = 'M16 Epic' }
-        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\webengine'; Stage = 'M16 Epic' }
-        @{ Path = '%APPDATA%\Battle.net'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%LOCALAPPDATA%\Battle.net'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%ProgramData%\Electronic Arts'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%LOCALAPPDATA%\Electronic Arts'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\save'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\logs'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%APPDATA%\Riot Client'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%LOCALAPPDATA%\Riot Client'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%ProgramData%\GOG.com'; Stage = 'M16 GamePlatform' }
-        @{ Path = '%APPDATA%\Adobe'; Stage = 'M16 Adobe' }
-        @{ Path = '%LOCALAPPDATA%\Adobe'; Stage = 'M16 Adobe' }
-        @{ Path = '%USERPROFILE%\.adobe'; Stage = 'M16 Adobe' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Adobe\Adobe\Common'; Stage = 'M16 Adobe' }
-        @{ Path = '%APPDATA%\Figma'; Stage = 'M16 Figma' }
-        @{ Path = '%LOCALAPPDATA%\Figma'; Stage = 'M16 Figma' }
-        @{ Path = '%APPDATA%\.minecraft\launcher_accounts.json'; Stage = 'M16 MC' }
-        @{ Path = '%APPDATA%\.minecraft\launcher_profiles.json'; Stage = 'M16 MC' }
-        @{ Path = '%APPDATA%\.minecraft\servers.dat'; Stage = 'M16 MC' }
-        @{ Path = '%APPDATA%\.minecraft\logs'; Stage = 'M16 MC' }
+        @{ Path = '%APPDATA%\UnityHub'; Stage = 'M16 Unity'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\UnityHub-Secondary'; Stage = 'M16 Unity'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.unity'; Stage = 'M16 Unity'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Unity'; Stage = 'M16 Unity'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%ProgramData%\Unity'; Stage = 'M16 Unity'; Unit = '整目录'; Group = '应用与包'; Risk = @('需管理员') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Unity Technologies'; Stage = 'M16 Unity'; Unit = '注册表键'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Steam'; Stage = 'M16 Steam'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Steam'; Stage = 'M16 Steam'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\config'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'SteamPath 来自 HKCU\Software\Valve\Steam（只读）'; Unit = '整目录'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\steamapps\loginusers.vdf'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'Steam 登录账户文件'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\ssfn*'; Action = 'DeletePathWildcard'; Stage = 'M16 Steam'; Detail = 'Steam 令牌文件（通配符）'; Unit = '通配符'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Config'; Stage = 'M16 Epic'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Logs'; Stage = 'M16 Epic'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\webengine'; Stage = 'M16 Epic'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Battle.net'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Battle.net'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%ProgramData%\Electronic Arts'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('需管理员') }
+        @{ Path = '%LOCALAPPDATA%\Electronic Arts'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\save'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Ubisoft Game Launcher\logs'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Riot Client'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Riot Client'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%ProgramData%\GOG.com'; Stage = 'M16 GamePlatform'; Unit = '整目录'; Group = '应用与包'; Risk = @('需管理员') }
+        @{ Path = '%APPDATA%\Adobe'; Stage = 'M16 Adobe'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Adobe'; Stage = 'M16 Adobe'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.adobe'; Stage = 'M16 Adobe'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Adobe\Adobe\Common'; Stage = 'M16 Adobe'; Unit = '注册表键'; Group = '应用与包'; Risk = @('不可恢复') }
+        @{ Path = '%APPDATA%\Figma'; Stage = 'M16 Figma'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%LOCALAPPDATA%\Figma'; Stage = 'M16 Figma'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\.minecraft\launcher_accounts.json'; Stage = 'M16 MC'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\.minecraft\launcher_profiles.json'; Stage = 'M16 MC'; Unit = '单文件'; Group = '应用与包'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\.minecraft\servers.dat'; Stage = 'M16 MC'; Unit = '单文件'; Group = '应用与包'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\.minecraft\logs'; Stage = 'M16 MC'; Unit = '整目录'; Group = '应用与包'; Risk = @('常规') }
     )
     'M17' = @(
-        @{ Path = '%USERPROFILE%\OpenVPN'; Stage = 'M17 OpenVPN' }
-        @{ Path = '%ProgramFiles%\OpenVPN\config'; Stage = 'M17 OpenVPN' }
-        @{ Path = '%ProgramFiles(x86)%\OpenVPN\config'; Stage = 'M17 OpenVPN' }
-        @{ Path = '%APPDATA%\WireGuard'; Stage = 'M17 WG' }
-        @{ Path = '%USERPROFILE%\.config\clash'; Stage = 'M17 Clash' }
-        @{ Path = '%APPDATA%\clash'; Stage = 'M17 Clash' }
-        @{ Path = '%APPDATA%\io.github.clash-verge-rev.clash-verge-rev'; Stage = 'M17 Clash' }
-        @{ Path = '%APPDATA%\clash-verge'; Stage = 'M17 Clash' }
-        @{ Path = '%APPDATA%\Clash for Windows'; Stage = 'M17 Clash' }
-        @{ Path = '%USERPROFILE%\.config\nekoray'; Stage = 'M17 V2Ray' }
-        @{ Path = '%APPDATA%\v2rayN'; Stage = 'M17 V2Ray' }
-        @{ Path = '%LOCALAPPDATA%\v2rayN'; Stage = 'M17 V2Ray' }
-        @{ Path = '%APPDATA%\NordVPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%LOCALAPPDATA%\NordVPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%APPDATA%\ExpressVPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%LOCALAPPDATA%\ExpressVPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%APPDATA%\Atlas VPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%LOCALAPPDATA%\Atlas VPN'; Stage = 'M17 Commercial' }
-        @{ Path = '%LOCALAPPDATA%\Tailscale'; Stage = 'M17 Tailscale' }
-        @{ Path = '%APPDATA%\Tailscale'; Stage = 'M17 Tailscale' }
-        @{ Path = '%ProgramData%\Tailscale'; Stage = 'M17 Tailscale' }
-        @{ Path = '%ProgramData%\ZeroTier\One'; Stage = 'M17 ZeroTier' }
-        @{ Path = '%LOCALAPPDATA%\ZeroTier'; Stage = 'M17 ZeroTier' }
-        @{ Path = '%USERPROFILE%\.config\sing-box'; Stage = 'M17 SingBox' }
-        @{ Path = '%APPDATA%\sing-box'; Stage = 'M17 SingBox' }
+        @{ Path = '%USERPROFILE%\OpenVPN'; Stage = 'M17 OpenVPN'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramFiles%\OpenVPN\config'; Stage = 'M17 OpenVPN'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%ProgramFiles(x86)%\OpenVPN\config'; Stage = 'M17 OpenVPN'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%APPDATA%\WireGuard'; Stage = 'M17 WG'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.config\clash'; Stage = 'M17 Clash'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\clash'; Stage = 'M17 Clash'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\io.github.clash-verge-rev.clash-verge-rev'; Stage = 'M17 Clash'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\clash-verge'; Stage = 'M17 Clash'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Clash for Windows'; Stage = 'M17 Clash'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.config\nekoray'; Stage = 'M17 V2Ray'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\v2rayN'; Stage = 'M17 V2Ray'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\v2rayN'; Stage = 'M17 V2Ray'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\NordVPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\NordVPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\ExpressVPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\ExpressVPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Atlas VPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Atlas VPN'; Stage = 'M17 Commercial'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Tailscale'; Stage = 'M17 Tailscale'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Tailscale'; Stage = 'M17 Tailscale'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%ProgramData%\Tailscale'; Stage = 'M17 Tailscale'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%ProgramData%\ZeroTier\One'; Stage = 'M17 ZeroTier'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%LOCALAPPDATA%\ZeroTier'; Stage = 'M17 ZeroTier'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.config\sing-box'; Stage = 'M17 SingBox'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\sing-box'; Stage = 'M17 SingBox'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
     )
     'M18' = @(
-        @{ Path = '%USERPROFILE%\.git-credentials'; Stage = 'M18 Git' }
-        @{ Path = '%USERPROFILE%\.gitconfig'; Stage = 'M18 Git' }
-        @{ Path = '%USERPROFILE%\.config\git\credentials'; Stage = 'M18 Git' }
-        @{ Path = '%LOCALAPPDATA%\GitCredentials'; Stage = 'M18 Git' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Git-Credential-Manager'; Stage = 'M18 Git' }
-        @{ Path = '%APPDATA%\Git-Credential-Manager-for-Windows'; Stage = 'M18 Git' }
-        @{ Path = '%LOCALAPPDATA%\Git-Credential-Manager'; Stage = 'M18 Git' }
-        @{ Path = '%LOCALAPPDATA%\Programs\GitCredentialManager'; Stage = 'M18 Git' }
-        @{ Path = '%APPDATA%\Subversion\auth'; Stage = 'M18 SVN' }
-        @{ Path = '%USERPROFILE%\.hgrc'; Stage = 'M18 Hg' }
-        @{ Path = '%USERPROFILE%\Mercurial.ini'; Stage = 'M18 Hg' }
+        @{ Path = '%USERPROFILE%\.git-credentials'; Stage = 'M18 Git'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.gitconfig'; Stage = 'M18 Git'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.config\git\credentials'; Stage = 'M18 Git'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\GitCredentials'; Stage = 'M18 Git'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Git-Credential-Manager'; Stage = 'M18 Git'; Unit = '注册表键'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Git-Credential-Manager-for-Windows'; Stage = 'M18 Git'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Git-Credential-Manager'; Stage = 'M18 Git'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Programs\GitCredentialManager'; Stage = 'M18 Git'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Subversion\auth'; Stage = 'M18 SVN'; Unit = '整目录'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.hgrc'; Stage = 'M18 Hg'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\Mercurial.ini'; Stage = 'M18 Hg'; Unit = '单文件'; Group = '远程与凭据'; Risk = @('敏感', '不可恢复') }
     )
     'M19' = @(
-        @{ Path = '%APPDATA%\Code\User\settings.json'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\User\keybindings.json'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\User\globalStorage'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\User\workspaceStorage'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\CachedData'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\CachedExtensions'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\logs'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code\storage'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Code - Insiders\User'; Stage = 'M19 VSCode' }
-        @{ Path = '%APPDATA%\Cursor\User\globalStorage'; Stage = 'M19 Cursor' }
-        @{ Path = '%APPDATA%\Cursor\User\workspaceStorage'; Stage = 'M19 Cursor' }
-        @{ Path = '%APPDATA%\Cursor\storage'; Stage = 'M19 Cursor' }
-        @{ Kind = 'dynamic'; Path = '%APPDATA%\JetBrains\*\options\*.xml'; Stage = 'M19 JetBrains'; Detail = '只读枚举 other/security/github/gist/proxy.settings 配置' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\VisualStudio'; Stage = 'M19 VSPro' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\VSCommon'; Stage = 'M19 VSPro' }
-        @{ Path = '%APPDATA%\Microsoft\VisualStudio\OnlineSettingsCache'; Stage = 'M19 VSPro' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\IdentityService'; Stage = 'M19 VSPro' }
-        @{ Path = '%USERPROFILE%\.aws\credentials'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.aws\config'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.azure\accessTokens.json'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.azure\azureProfile.json'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.azure\msal_token_cache.json'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.azure\msal_http_cache.json'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.config\gcloud\credentials.db'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.config\gcloud\legacy_credentials'; Stage = 'M19 Cloud' }
-        @{ Path = '%APPDATA%\gcloud\credentials.db'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.kube\config'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.kube\cache'; Stage = 'M19 Cloud' }
-        @{ Path = '%USERPROFILE%\.npmrc'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%USERPROFILE%\.yarnrc'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%USERPROFILE%\.yarnrc.yml'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%APPDATA%\npm\.npmrc'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%USERPROFILE%\.pypirc'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%APPDATA%\pip\pip.ini'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%LOCALAPPDATA%\pip\pip.conf'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%USERPROFILE%\.nuget\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%APPDATA%\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr' }
-        @{ Path = '%USERPROFILE%\.vimrc'; Stage = 'M19 Editor' }
-        @{ Path = '%USERPROFILE%\.vim'; Stage = 'M19 Editor' }
-        @{ Path = '%USERPROFILE%\.config\nvim'; Stage = 'M19 Editor' }
-        @{ Path = '%USERPROFILE%\.emacs'; Stage = 'M19 Editor' }
-        @{ Path = '%USERPROFILE%\.emacs.d'; Stage = 'M19 Editor' }
-        @{ Path = '%APPDATA%\Sublime Text'; Stage = 'M19 Editor' }
-        @{ Path = '%APPDATA%\Sublime Text 3'; Stage = 'M19 Editor' }
-        @{ Path = '%USERPROFILE%\.docker'; Stage = 'M19 VM' }
-        @{ Path = '%USERPROFILE%\.config\containers'; Stage = 'M19 VM' }
-        @{ Path = '%USERPROFILE%\.minikube'; Stage = 'M19 VM' }
-        @{ Path = '%USERPROFILE%\.VirtualBox'; Stage = 'M19 VM' }
-        @{ Path = '%APPDATA%\VMware'; Stage = 'M19 VM' }
-        @{ Path = '%USERPROFILE%\.android'; Stage = 'M19 Android' }
-        @{ Path = '%USERPROFILE%\.gradle\gradle.properties'; Stage = 'M19 Android' }
-        @{ Path = '%USERPROFILE%\.m2\settings.xml'; Stage = 'M19 Maven' }
-        @{ Path = '%USERPROFILE%\.java\.userPrefs'; Stage = 'M19 Maven' }
-        @{ Path = '%USERPROFILE%\.cargo\credentials'; Stage = 'M19 Cargo' }
-        @{ Path = '%USERPROFILE%\.cargo\credentials.toml'; Stage = 'M19 Cargo' }
-        @{ Path = '%APPDATA%\helm\repositories.yaml'; Stage = 'M19 Helm' }
-        @{ Path = '%APPDATA%\helm\registry.json'; Stage = 'M19 Helm' }
-        @{ Path = '%USERPROFILE%\.terraform.d\credentials.tfrc.json'; Stage = 'M19 Terraform' }
-        @{ Path = '%USERPROFILE%\.terraform.d\terraform.rc'; Stage = 'M19 Terraform' }
-        @{ Path = '%USERPROFILE%\.vagrant.d'; Stage = 'M19 Vagrant' }
-        @{ Path = '%USERPROFILE%\.condarc'; Stage = 'M19 Conda' }
-        @{ Path = '%USERPROFILE%\.continuum'; Stage = 'M19 Conda' }
-        @{ Path = '%USERPROFILE%\.jupyter\jupyter_notebook_config.json'; Stage = 'M19 Conda' }
-        @{ Path = '%USERPROFILE%\.jupyter\jupyter_lab_config.py'; Stage = 'M19 Conda' }
-        @{ Path = '%USERPROFILE%\.jupyter\nbconfig'; Stage = 'M19 Conda' }
-        @{ Path = '%USERPROFILE%\.config\go\telemetry'; Stage = 'M19 Go' }
-        @{ Path = '%APPDATA%\go-env'; Stage = 'M19 Go' }
-        @{ Path = '%APPDATA%\Postman'; Stage = 'M19 Postman' }
-        @{ Path = '%LOCALAPPDATA%\Postman'; Stage = 'M19 Postman' }
-        @{ Path = '%APPDATA%\Insomnia'; Stage = 'M19 Insomnia' }
-        @{ Path = '%LOCALAPPDATA%\Insomnia'; Stage = 'M19 Insomnia' }
-        @{ Path = '%USERPROFILE%\.cache\huggingface\token'; Stage = 'M19 AI' }
-        @{ Path = '%USERPROFILE%\.openai'; Stage = 'M19 AI' }
+        @{ Path = '%APPDATA%\Code\User\settings.json'; Stage = 'M19 VSCode'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\User\keybindings.json'; Stage = 'M19 VSCode'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\User\globalStorage'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\User\workspaceStorage'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\CachedData'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\CachedExtensions'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\logs'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code\storage'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Code - Insiders\User'; Stage = 'M19 VSCode'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Cursor\User\globalStorage'; Stage = 'M19 Cursor'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Cursor\User\workspaceStorage'; Stage = 'M19 Cursor'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Cursor\storage'; Stage = 'M19 Cursor'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Kind = 'dynamic'; Path = '%APPDATA%\JetBrains\*\options\*.xml'; Stage = 'M19 JetBrains'; Detail = '只读枚举 other/security/github/gist/proxy.settings 配置'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\VisualStudio'; Stage = 'M19 VSPro'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\VSCommon'; Stage = 'M19 VSPro'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Microsoft\VisualStudio\OnlineSettingsCache'; Stage = 'M19 VSPro'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\IdentityService'; Stage = 'M19 VSPro'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.aws\credentials'; Stage = 'M19 Cloud'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.aws\config'; Stage = 'M19 Cloud'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.azure\accessTokens.json'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.azure\azureProfile.json'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.azure\msal_token_cache.json'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.azure\msal_http_cache.json'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.config\gcloud\credentials.db'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.config\gcloud\legacy_credentials'; Stage = 'M19 Cloud'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\gcloud\credentials.db'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.kube\config'; Stage = 'M19 Cloud'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.kube\cache'; Stage = 'M19 Cloud'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.npmrc'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.yarnrc'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.yarnrc.yml'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\npm\.npmrc'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.pypirc'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\pip\pip.ini'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\pip\pip.conf'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.nuget\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\NuGet\NuGet.Config'; Stage = 'M19 PkgMgr'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.vimrc'; Stage = 'M19 Editor'; Unit = '单文件'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.vim'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.config\nvim'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.emacs'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.emacs.d'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Sublime Text'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Sublime Text 3'; Stage = 'M19 Editor'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.docker'; Stage = 'M19 VM'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.config\containers'; Stage = 'M19 VM'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.minikube'; Stage = 'M19 VM'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.VirtualBox'; Stage = 'M19 VM'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\VMware'; Stage = 'M19 VM'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.android'; Stage = 'M19 Android'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%USERPROFILE%\.gradle\gradle.properties'; Stage = 'M19 Android'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.m2\settings.xml'; Stage = 'M19 Maven'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.java\.userPrefs'; Stage = 'M19 Maven'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%USERPROFILE%\.cargo\credentials'; Stage = 'M19 Cargo'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.cargo\credentials.toml'; Stage = 'M19 Cargo'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\helm\repositories.yaml'; Stage = 'M19 Helm'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\helm\registry.json'; Stage = 'M19 Helm'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.terraform.d\credentials.tfrc.json'; Stage = 'M19 Terraform'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.terraform.d\terraform.rc'; Stage = 'M19 Terraform'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.vagrant.d'; Stage = 'M19 Vagrant'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.condarc'; Stage = 'M19 Conda'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.continuum'; Stage = 'M19 Conda'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.jupyter\jupyter_notebook_config.json'; Stage = 'M19 Conda'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.jupyter\jupyter_lab_config.py'; Stage = 'M19 Conda'; Unit = '单文件'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.jupyter\nbconfig'; Stage = 'M19 Conda'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.config\go\telemetry'; Stage = 'M19 Go'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\go-env'; Stage = 'M19 Go'; Unit = '整目录'; Group = '开发工具'; Risk = @('常规') }
+        @{ Path = '%APPDATA%\Postman'; Stage = 'M19 Postman'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Postman'; Stage = 'M19 Postman'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%APPDATA%\Insomnia'; Stage = 'M19 Insomnia'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%LOCALAPPDATA%\Insomnia'; Stage = 'M19 Insomnia'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.cache\huggingface\token'; Stage = 'M19 AI'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
+        @{ Path = '%USERPROFILE%\.openai'; Stage = 'M19 AI'; Unit = '整目录'; Group = '开发工具'; Risk = @('敏感') }
     )
     'M20' = @(
-        @{ Path = '%USERPROFILE%\OneDrive'; Stage = 'M20.1 OneDrive' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\OneDrive\settings'; Stage = 'M20.1 OneDrive' }
-        @{ Path = '%APPDATA%\Microsoft\OneDrive'; Stage = 'M20.1 OneDrive' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Common\Identity'; Stage = 'M20.2 Office' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Common\Identity'; Stage = 'M20.2 Office' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\16.0\Licensing'; Stage = 'M20.2 Office' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\15.0\Licensing'; Stage = 'M20.2 Office' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AAD.BrokerPlugin*'; Stage = 'M20.3 AAD' }
-        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AccountsControl*'; Stage = 'M20.3 AAD' }
-        @{ Kind = 'command'; Resolve = 'appx'; Path = '当前用户 Appx（预配应用重置）'; Action = 'ResetAppx'; Stage = 'M20.4 Appx'; Detail = '先保存清单再重注册；排除 Edge Stable；禁止 -AllUsers' }
-        @{ Kind = 'service'; Path = 'TokenBroker'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
-        @{ Kind = 'service'; Path = 'wlidsvc'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityStore'; Stage = 'M20.5 Reg' }
-        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage'; Stage = 'M20.5 Reg' }
-        @{ Kind = 'registryValue'; Path = 'HKCU:\Software\Microsoft\Internet Explorer\Main'; ValueName = 'Identity'; Action = 'DeleteRegistryValue'; Stage = 'M20.5 Reg'; Detail = '删除 Identity 注册表值（非子键）' }
-        @{ Kind = 'registry'; Path = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg'; Detail = '需 -AllUsers' }
-        @{ Kind = 'dynamic'; Resolve = 'hku-sids'; Path = 'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'; Action = 'DeleteRegistryKey'; Stage = 'M20.5 HKU'; Detail = '只读枚举已加载的其他用户配置单元' }
-        @{ Kind = 'command'; Path = '凭据管理器条目（Target 脱敏）'; Action = 'DeleteCredential'; Stage = 'M20.6 Cred' }
-        @{ Kind = 'command'; Path = 'PasswordVault 凭据'; Action = 'ClearPasswordVault'; Stage = 'M20.6 Cred' }
-        @{ Kind = 'dynamic'; Path = '%APPDATA%\Microsoft\Protect\{SID}'; Stage = 'M20.7 DPAPI'; Detail = '仅当前用户 SID 的 DPAPI 主密钥' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam' }
-        @{ Path = '%APPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam' }
-        @{ Path = '%LOCALAPPDATA%\Low\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\WinBio'; Stage = 'M20.7 WinHello' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\AccountPictures'; Stage = 'M20.7 WinHello' }
-        @{ Kind = 'service'; Path = 'NgcSvc'; Action = 'StopService'; Stage = 'M20.7 NGC'; Detail = '停止后按原状态恢复' }
-        @{ Path = '%LOCALAPPDATA%\Microsoft\Ngc'; Stage = 'M20.7 NGC' }
-        @{ Kind = 'command'; Path = '系统事件日志（Application/Security/System 等）'; Action = 'ClearEventLog'; Stage = 'M20.8' }
+        @{ Path = '%USERPROFILE%\OneDrive'; Stage = 'M20.1 OneDrive'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\OneDrive\settings'; Stage = 'M20.1 OneDrive'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Microsoft\OneDrive'; Stage = 'M20.1 OneDrive'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\16.0\Common\Identity'; Stage = 'M20.2 Office'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Office\15.0\Common\Identity'; Stage = 'M20.2 Office'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\16.0\Licensing'; Stage = 'M20.2 Office'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Office\15.0\Licensing'; Stage = 'M20.2 Office'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AAD.BrokerPlugin*'; Stage = 'M20.3 AAD'; Unit = '通配符'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AccountsControl*'; Stage = 'M20.3 AAD'; Unit = '通配符'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'command'; Resolve = 'appx'; Path = '当前用户 Appx（预配应用重置）'; Action = 'ResetAppx'; Stage = 'M20.4 Appx'; Detail = '先保存清单再重注册；排除 Edge Stable；禁止 -AllUsers'; Unit = '命令'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'service'; Path = 'TokenBroker'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复'; Unit = '服务'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Kind = 'service'; Path = 'wlidsvc'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复'; Unit = '服务'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityStore'; Stage = 'M20.5 Reg'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage'; Stage = 'M20.5 Reg'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registryValue'; Path = 'HKCU:\Software\Microsoft\Internet Explorer\Main'; ValueName = 'Identity'; Action = 'DeleteRegistryValue'; Stage = 'M20.5 Reg'; Detail = '删除 Identity 注册表值（非子键）'; Unit = '注册表值'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'registry'; Path = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg'; Detail = '需 -AllUsers'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Kind = 'dynamic'; Resolve = 'hku-sids'; Path = 'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'; Action = 'DeleteRegistryKey'; Stage = 'M20.5 HKU'; Detail = '只读枚举已加载的其他用户配置单元'; Unit = '注册表键'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Kind = 'command'; Path = '凭据管理器条目（Target 脱敏）'; Action = 'DeleteCredential'; Stage = 'M20.6 Cred'; Unit = '命令'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'command'; Path = 'PasswordVault 凭据'; Action = 'ClearPasswordVault'; Stage = 'M20.6 Cred'; Unit = '命令'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'dynamic'; Path = '%APPDATA%\Microsoft\Protect\{SID}'; Stage = 'M20.7 DPAPI'; Detail = '仅当前用户 SID 的 DPAPI 主密钥'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%APPDATA%\Microsoft\Credentials'; Stage = 'M20.7 CredRoam'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Low\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\CryptnetUrlCache'; Stage = 'M20.7 CryptNet'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\WinBio'; Stage = 'M20.7 WinHello'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Windows\AccountPictures'; Stage = 'M20.7 WinHello'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'service'; Path = 'NgcSvc'; Action = 'StopService'; Stage = 'M20.7 NGC'; Detail = '停止后按原状态恢复'; Unit = '服务'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
+        @{ Path = '%LOCALAPPDATA%\Microsoft\Ngc'; Stage = 'M20.7 NGC'; Unit = '整目录'; Group = '系统与日志'; Risk = @('敏感', '不可恢复') }
+        @{ Kind = 'command'; Path = '系统事件日志（Application/Security/System 等）'; Action = 'ClearEventLog'; Stage = 'M20.8'; Unit = '命令'; Group = '系统与日志'; Risk = @('敏感', '不可恢复', '需管理员') }
     )
     'M21' = @(
-        @{ Kind = 'wsl'; Path = 'WSL 发行版'; Action = 'DeleteWslPath'; Stage = 'M21 WSL' }
+        @{ Kind = 'wsl'; Path = 'WSL 发行版'; Action = 'DeleteWslPath'; Stage = 'M21 WSL'; Unit = '命令'; Group = '开发工具'; Risk = @('敏感', '不可恢复') }
     )
 }
+
+# 确认页展示常量（v2.6.0）：稳定顺序，供分组与标签排序使用；不参与执行顺序
+$script:WipePlanUnits = @('整目录', '逐项', '单文件', '注册表键', '注册表值', '服务', '命令', '通配符')
+$script:WipePlanRiskOrder = @('敏感', '不可恢复', '需管理员', '链接', '作用域外', '受保护', '未枚举', '截断', '常规')
+$script:WipePlanGroupOrder = @('临时文件', '浏览器', '远程与凭据', '开发工具', '系统与日志', '应用与包')
 
 # 重置计划缓存（每次运行 / 每组测试前调用，避免跨运行复用旧枚举结果）
 function Reset-WipePlanCache {
@@ -1767,7 +1836,10 @@ function New-WipePlanDescriptor {
         [string]$Action,
         [string]$Kind,
         [string]$Detail = '',
-        [string]$ValueName = ''
+        [string]$ValueName = '',
+        [string]$Unit = '',
+        [string]$Group = '',
+        [object]$Risk = @()
     )
     return [pscustomobject]@{
         Module    = $Module
@@ -1777,6 +1849,25 @@ function New-WipePlanDescriptor {
         Kind      = $Kind
         Detail    = $Detail
         ValueName = $ValueName
+        Unit      = $Unit
+        Group     = $Group
+        Risk      = @($Risk)
+    }
+}
+
+# 给一组描述符补齐展示元数据（只影响确认页，不参与删除决策）
+function Set-WipePlanDescriptorMetadata {
+    param(
+        [object[]]$Items = @(),
+        [string]$Unit = '',
+        [string]$Group = '',
+        [object]$Risk = @()
+    )
+    foreach ($item in @($Items)) {
+        if (-not $item) { continue }
+        $item.Unit = $Unit
+        $item.Group = $Group
+        $item.Risk = @($Risk)
     }
 }
 
@@ -1797,6 +1888,10 @@ function Get-WipePlanEntryTargets {
     $stage = [string]$Entry.Stage
     $detail = if ($Entry.Detail) { [string]$Entry.Detail } else { '' }
     $path = Expand-WipePlanPath -Path ([string]$Entry.Path)
+    # 展示元数据来自目录条目（不是按路径字符串猜测）；缺失时退回保守默认值
+    $unit = if ($Entry.Unit) { [string]$Entry.Unit } else { '整目录' }
+    $group = if ($Entry.Group) { [string]$Entry.Group } else { '' }
+    $risk = if ($Entry.Risk) { @($Entry.Risk) } else { @() }
     $items = New-Object System.Collections.Generic.List[object]
     $total = 0
     $unenumerated = $false
@@ -1827,6 +1922,7 @@ function Get-WipePlanEntryTargets {
             }
         }
         $total = [int]$items.Count
+        Set-WipePlanDescriptorMetadata -Items $items -Unit $unit -Group $group -Risk $risk
         return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $false }
     }
     if ($Entry.Resolve -eq 'hku-sids') {
@@ -1853,6 +1949,7 @@ function Get-WipePlanEntryTargets {
             }
         }
         $total = [int]$items.Count
+        Set-WipePlanDescriptorMetadata -Items $items -Unit $unit -Group $group -Risk $risk
         return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $false }
     }
     if ($Entry.Resolve -eq 'steampath') {
@@ -1868,6 +1965,7 @@ function Get-WipePlanEntryTargets {
         if (-not $steamRoot) {
             [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' `
                 -Detail 'SteamPath 不可用（HKCU 未配置或不是绝对路径）'))
+            Set-WipePlanDescriptorMetadata -Items $items -Unit $unit -Group $group -Risk $risk
             return [pscustomobject]@{ Items = [object[]]$items; Total = 1; Unenumerated = $false }
         }
         $relative = ([string]$Entry.Path) -replace '^<SteamPath>\\?', ''
@@ -1895,6 +1993,7 @@ function Get-WipePlanEntryTargets {
             [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePath' -Kind 'path' -Detail $detail))
         }
         $total = [int]$items.Count
+        Set-WipePlanDescriptorMetadata -Items $items -Unit $unit -Group $group -Risk $risk
         return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $unenumerated }
     }
     switch ($kind) {
@@ -2014,6 +2113,7 @@ function Get-WipePlanEntryTargets {
             $total = 1
         }
     }
+    Set-WipePlanDescriptorMetadata -Items $items -Unit $unit -Group $group -Risk $risk
     return [pscustomobject]@{ Items = [object[]]$items; Total = [int]$total; Unenumerated = [bool]$unenumerated }
 }
 
@@ -2093,6 +2193,9 @@ function Get-WipePlanItem {
         Marker           = '[PLAN]'
         Detail           = [string]$Descriptor.Detail
         ValueName        = [string]$Descriptor.ValueName
+        Unit             = [string]$Descriptor.Unit
+        Group            = [string]$Descriptor.Group
+        Risk             = @($Descriptor.Risk)
         SizeBytes        = $null
         EntryCount       = $null
         EntryCountTruncated = $false
@@ -2372,6 +2475,18 @@ function Get-WipePlan {
         $moduleId = [string]$module.Id
         $entries = @()
         if ($script:WipePlanCatalog.Contains($moduleId)) { $entries = @($script:WipePlanCatalog[$moduleId]) }
+        # 模块的 Stage 分组与风险标签来自目录元数据（只影响展示）
+        $moduleGroups = New-Object System.Collections.Generic.List[string]
+        $moduleRisks = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in $entries) {
+            $entryGroup = [string]$entry.Group
+            if ($entryGroup -and -not $moduleGroups.Contains($entryGroup)) { [void]$moduleGroups.Add($entryGroup) }
+            foreach ($entryRisk in @($entry.Risk)) {
+                $riskText = [string]$entryRisk
+                if ($riskText -and -not $moduleRisks.Contains($riskText)) { [void]$moduleRisks.Add($riskText) }
+            }
+        }
+        $moduleGroup = if ($moduleGroups.Count -gt 0) { $moduleGroups[0] } else { '未分组' }
         $total = 0
         $unenumerated = $false
         $items = New-Object System.Collections.Generic.List[object]
@@ -2390,6 +2505,8 @@ function Get-WipePlan {
         $row = [pscustomobject]@{
             Id           = $moduleId
             Name         = [string]$module.Name
+            Group        = $moduleGroup
+            Risks        = [string[]]$moduleRisks.ToArray()
             Total        = [int]$total
             Expanded     = [int]$items.Count
             Omitted      = [int][math]::Max(0, $total - $items.Count)
@@ -2402,14 +2519,28 @@ function Get-WipePlan {
     }
     $script:PlanGenerationCount++
     $moduleArray = [object[]]$moduleRows
+    # Stage 顺序：先按固定展示顺序，未登记的分组按出现顺序追加
+    $stages = New-Object System.Collections.Generic.List[string]
+    foreach ($stageName in $script:WipePlanGroupOrder) {
+        if (@($moduleArray | Where-Object { [string]$_.Group -eq $stageName }).Count -gt 0) { [void]$stages.Add($stageName) }
+    }
+    foreach ($row in $moduleArray) {
+        $rowGroup = [string]$row.Group
+        if ($rowGroup -and -not $stages.Contains($rowGroup)) { [void]$stages.Add($rowGroup) }
+    }
+    $sensitiveTargets = @($allItems | Where-Object { @($_.Risk) -contains '敏感' }).Count
     return [pscustomobject]@{
-        Modules      = $moduleArray
-        Items        = [object[]]$allItems
-        Total        = [int](($moduleArray | Measure-Object -Property Total -Sum).Sum)
-        Expanded     = [int]$allItems.Count
-        Omitted      = [int][math]::Max(0, [int](($moduleArray | Measure-Object -Property Total -Sum).Sum) - $allItems.Count)
-        Unenumerated = [bool](@($moduleArray | Where-Object { $_.Unenumerated }).Count -gt 0)
-        Counts       = (Get-WipePlanSummary -Items ([object[]]$allItems))
+        Modules          = $moduleArray
+        Items            = [object[]]$allItems
+        Stages           = [string[]]$stages.ToArray()
+        StageCount       = [int]$stages.Count
+        ModuleCount      = [int]$moduleArray.Count
+        SensitiveTargets = [int]$sensitiveTargets
+        Total            = [int](($moduleArray | Measure-Object -Property Total -Sum).Sum)
+        Expanded         = [int]$allItems.Count
+        Omitted          = [int][math]::Max(0, [int](($moduleArray | Measure-Object -Property Total -Sum).Sum) - $allItems.Count)
+        Unenumerated     = [bool](@($moduleArray | Where-Object { $_.Unenumerated }).Count -gt 0)
+        Counts           = (Get-WipePlanSummary -Items ([object[]]$allItems))
     }
 }
 
@@ -2460,11 +2591,49 @@ function Get-WipePlanSummary {
     return $summary
 }
 
+# 风险标签（纯函数）：静态 Risk 来自目录元数据；链接/作用域外/受保护/需管理员由计划项状态推导
+function Get-WipePlanRiskTags {
+    param(
+        [object]$Item,
+        [switch]$IncludeNormal,
+        [switch]$IncludeRuntime
+    )
+    $tags = New-Object System.Collections.Generic.List[string]
+    foreach ($risk in @($Item.Risk)) {
+        $text = [string]$risk
+        if ($text -and -not $tags.Contains($text)) { [void]$tags.Add($text) }
+    }
+    if ($IncludeRuntime) {
+        $runtimeTag = switch ([string]$Item.Marker) {
+            '[LINK]'    { '链接' }
+            '[SCOPE]'   { '作用域外' }
+            '[PROTECT]' { '受保护' }
+            '[ADMIN]'   { '需管理员' }
+            default     { '' }
+        }
+        if ($runtimeTag -and -not $tags.Contains($runtimeTag)) { [void]$tags.Add($runtimeTag) }
+        if (($Item.EntryCountTruncated -or $Item.ChildrenTruncated) -and -not $tags.Contains('未枚举')) { [void]$tags.Add('未枚举') }
+        if ([int]$Item.OmittedChildren -gt 0 -and -not $tags.Contains('截断')) { [void]$tags.Add('截断') }
+    }
+    $special = @($tags | Where-Object { $_ -ne '常规' })
+    if ($special.Count -gt 0) { $tags = @($special) }
+    elseif (-not $IncludeNormal) { $tags = @() }
+    $ordered = New-Object System.Collections.Generic.List[string]
+    foreach ($known in $script:WipePlanRiskOrder) {
+        if ($tags -contains $known) { [void]$ordered.Add($known) }
+    }
+    foreach ($tag in @($tags)) {
+        if ($tag -and -not $ordered.Contains($tag)) { [void]$ordered.Add($tag) }
+    }
+    return [string[]]$ordered.ToArray()
+}
+
 # 单条目标行（纯函数）
 function Format-WipePlanTargetLine {
     param(
         [object]$Item,
-        [switch]$FullPreview
+        [switch]$FullPreview,
+        [int]$Index = 0
     )
     $displayPath = [string]$Item.Path
     if ([string]$Item.Kind -eq 'registryValue' -and $Item.ValueName) {
@@ -2490,7 +2659,11 @@ function Format-WipePlanTargetLine {
         $metaParts += $detailText
     }
     $meta = if ($metaParts.Count -gt 0) { '（' + ($metaParts -join '；') + '）' } else { '' }
-    return ('  {0} {1}  {2}{3}' -f $Item.Marker, $Item.Type, $pathText, $meta)
+    $indexText = if ($Index -gt 0) { ('#{0} ' -f $Index) } else { '' }
+    $unitText = if ($Item.Unit) { ('[{0}] ' -f [string]$Item.Unit) } else { '' }
+    $riskTags = @(Get-WipePlanRiskTags -Item $Item -IncludeRuntime)
+    $riskText = if ($riskTags.Count -gt 0) { ' ' + (($riskTags | ForEach-Object { '[{0}]' -f $_ }) -join '') } else { '' }
+    return ('  {0} {1}{2}{3}  {4}{5}{6}' -f $Item.Marker, $indexText, $unitText, $Item.Type, $pathText, $meta, $riskText)
 }
 
 # 单条子项行（纯函数）：文件显示大小，子目录显示条目数，链接不展开
@@ -2516,113 +2689,206 @@ function Format-WipePlanChildLine {
 }
 
 # 渲染确认页（纯函数，便于测试；不写日志、不删除）
+# -FullPreview：完整枚举 + 原始路径（兼容旧语义）
+# -RevealPaths：只切换原始路径显示，保持 -PreviewLimit 枚举/打印上限（R 键使用）
 function Format-WipePlanPreview {
     param(
         [object]$Plan,
         [int]$PreviewLimit = 50,
         [switch]$FullPreview,
+        [switch]$RevealPaths,
         [switch]$Compact
     )
     if (-not $Plan) { return @() }
+    $showRaw = $FullPreview -or $RevealPaths
     $lines = New-Object System.Collections.Generic.List[string]
     $counts = $Plan.Counts
+    $modules = @($Plan.Modules)
+    # Stage 分组：固定顺序优先，未登记分组按出现顺序追加；组内保持模块原顺序
+    $groupOrder = New-Object System.Collections.Generic.List[string]
+    foreach ($stageName in $script:WipePlanGroupOrder) {
+        if (@($modules | Where-Object { [string]$_.Group -eq $stageName }).Count -gt 0) { [void]$groupOrder.Add($stageName) }
+    }
+    foreach ($module in $modules) {
+        $moduleGroup = if ($module.Group) { [string]$module.Group } else { '未分组' }
+        if (-not $groupOrder.Contains($moduleGroup)) { [void]$groupOrder.Add($moduleGroup) }
+    }
+    $grouped = @{}
+    foreach ($module in $modules) {
+        $moduleGroup = if ($module.Group) { [string]$module.Group } else { '未分组' }
+        if (-not $grouped.ContainsKey($moduleGroup)) { $grouped[$moduleGroup] = New-Object System.Collections.Generic.List[object] }
+        [void]$grouped[$moduleGroup].Add($module)
+    }
+    # 展示顺序内的目标序号（R/V 只影响当前屏幕，序号也按展示顺序）
+    $indexByItem = @{}
+    $runningIndex = 0
+    foreach ($stageName in $groupOrder) {
+        foreach ($module in $grouped[$stageName]) {
+            foreach ($item in @($module.Items)) {
+                $runningIndex++
+                $indexByItem[$item] = $runningIndex
+            }
+        }
+    }
+    $stageCount = if ($null -ne $Plan.StageCount) { [int]$Plan.StageCount } else { $groupOrder.Count }
+    $moduleCount = if ($null -ne $Plan.ModuleCount) { [int]$Plan.ModuleCount } else { $modules.Count }
+    $sensitiveCount = if ($null -ne $Plan.SensitiveTargets) {
+        [int]$Plan.SensitiveTargets
+    } else {
+        @($Plan.Items | Where-Object { @($_.Risk) -contains '敏感' }).Count
+    }
     $planLabel = if ($Plan.Unenumerated) { '至少 {0} 项' -f $Plan.Total } else { '{0} 项' -f $Plan.Total }
     $lines.Add('')
-    $lines.Add('========== 确认页：本次将处理的内容（按模块）==========')
+    $lines.Add('========== 确认页：本次将处理的内容（按 Stage 分组）==========')
+    $lines.Add(('  总览：{0} 个 Stage · {1} 个模块 · {2} · 敏感项 {3} 项' -f `
+        $stageCount, $moduleCount, $planLabel, $sensitiveCount))
     $lines.Add(('  计划：{0} / 已展开 {1} 项 / {2}' -f $planLabel, $Plan.Expanded, `
         $(if ($Plan.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $Plan.Omitted })))
     $lines.Add(('  按已展开 {0} 项统计：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
         $Plan.Expanded, $counts.Directories, $counts.Files, $counts.Links, $counts.Registries, $counts.Services, $counts.Commands))
     $lines.Add('  标记：[PLAN] 计划处理  [LINK] 仅删链接本身  [SCOPE] 作用域外  [PROTECT] 受保护  [ADMIN] 需管理员  [MISSING] 不存在  [ERROR] 枚举失败')
+    $lines.Add('  删除单位：[整目录] 目录递归删除  [逐项] 只删子项、父目录保留  [单文件]  [注册表键]  [注册表值]  [服务]  [命令]  [通配符]')
+    $lines.Add('  风险标签：[敏感] 凭据/私钥/浏览器密码  [不可恢复]  [需管理员]  [链接]  [作用域外]  [受保护]  [未枚举]  [截断]  [常规]')
     if ($FullPreview) {
         $lines.Add('  ⚠️ -FullPreview：显示原始路径（含用户名 / 机器名），请勿外发或截图分享')
+    } elseif ($RevealPaths) {
+        $lines.Add('  ⚠️ R：当前屏幕显示原始路径（含用户名 / 机器名），仅当前屏幕，不写入报告/日志')
     } else {
-        $lines.Add('  路径按日志口径脱敏（%USERPROFILE% / <USER> / <SID> / <HOST>）；需要原始路径请加 -FullPreview')
+        $lines.Add('  路径按日志口径脱敏（%USERPROFILE% / <USER> / <SID> / <HOST>）；需要原始路径请加 -FullPreview，或在 Y/N 提示处按 R 切换')
     }
-    foreach ($module in @($Plan.Modules)) {
+    $printedTargetsTotal = 0
+    $stageNumber = 0
+    foreach ($stageName in $groupOrder) {
+        $stageNumber++
+        $stageModules = $grouped[$stageName].ToArray()
         $lines.Add('')
-        $moduleCounts = $module.Counts
-        $moduleLabel = if ($module.Unenumerated) { '至少 {0} 项' -f $module.Total } else { '{0} 项' -f $module.Total }
-        $moduleTail = if ($module.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $module.Omitted }
-        if ($Compact) {
-            $lines.Add(('[{0}] {1}：计划：{2} / 已展开 {3} 项 / {4}' -f $module.Id, $module.Name, $moduleLabel, $module.Expanded, $moduleTail))
-            $lines.Add(('      类型（按已展开 {0} 项）：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
-                $module.Expanded, $moduleCounts.Directories, $moduleCounts.Files, $moduleCounts.Links, $moduleCounts.Registries, $moduleCounts.Services, $moduleCounts.Commands))
-            $lines.Add(('      状态（按已展开 {0} 项）：可处理 {1} · 缺失 {2} · 需管理员 {3} · 作用域外 {4} · 受保护 {5} · 失败 {6}' -f `
-                $module.Expanded, $moduleCounts.WouldDelete, $moduleCounts.Missing, $moduleCounts.RequiresAdmin, $moduleCounts.ScopeExcluded, $moduleCounts.Protect, $moduleCounts.Error))
-            $lines.Add('      内容未展开：只显示计划路径与条数（加 -FullPreview 可展开逐项明细）')
-            continue
-        }
-        $lines.Add(('[{0}] {1}（计划：{2} / 已展开 {3} 项 / {4}）' -f $module.Id, $module.Name, $moduleLabel, $module.Expanded, $moduleTail))
-        $budget = if ($FullPreview) { [int]::MaxValue } else { [math]::Max(1, $PreviewLimit) }
-        $used = 0
-        $printedTargets = 0
-        foreach ($item in @($module.Items)) {
-            if ($used -ge $budget) { break }
-            $lines.Add((Format-WipePlanTargetLine -Item $item -FullPreview:$FullPreview))
-            $used++
-            $printedTargets++
-            $childEntries = @($item.Children)
-            if ($childEntries.Count -gt 0) {
-                $shown = 0
-                foreach ($child in $childEntries) {
-                    if ($used -ge $budget) { break }
-                    $lines.Add('      ' + (Format-WipePlanChildLine -Child $child -FullPreview:$FullPreview))
-                    $used++
-                    $shown++
-                }
-                if ($item.ChildrenTruncated) {
-                    # 提前停止：剩余条目没有被枚举，不能给出精确条数
-                    $lines.Add('      … 其余未枚举（-FullPreview 完整枚举）')
-                } else {
-                    $hiddenChildren = ($childEntries.Count - $shown) + [int]$item.OmittedChildren
-                    if ($hiddenChildren -gt 0 -and $used -lt $budget) {
-                        $lines.Add(('      … 其余 {0} 项，使用 -FullPreview 查看' -f $hiddenChildren))
+        $lines.Add(('  ── Stage {0}/{1}：{2}（{3} 个模块）──' -f $stageNumber, $stageCount, $stageName, $stageModules.Count))
+        foreach ($module in $stageModules) {
+            $moduleCounts = $module.Counts
+            $moduleLabel = if ($module.Unenumerated) { '至少 {0} 项' -f $module.Total } else { '{0} 项' -f $module.Total }
+            $moduleTail = if ($module.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $module.Omitted }
+            $moduleRiskTags = @(Get-WipePlanRiskTags -Item ([pscustomobject]@{ Risk = @($module.Risks) }) -IncludeNormal)
+            if ($moduleRiskTags.Count -eq 0) { $moduleRiskTags = @('常规') }
+            $moduleRiskText = ' ' + (($moduleRiskTags | ForEach-Object { '[{0}]' -f $_ }) -join '')
+            $moduleFlags = ''
+            if ($module.Unenumerated) { $moduleFlags += '[未枚举]' }
+            if ([int]$module.Omitted -gt 0) { $moduleFlags += '[截断]' }
+            if ($moduleFlags) { $moduleFlags = ' ' + $moduleFlags }
+            if ($Compact) {
+                $lines.Add(('[{0}] {1}{2}{3}：计划：{4} / 已展开 {5} 项 / {6}' -f $module.Id, $module.Name, $moduleRiskText, $moduleFlags, $moduleLabel, $module.Expanded, $moduleTail))
+                $lines.Add(('      类型（按已展开 {0} 项）：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
+                    $module.Expanded, $moduleCounts.Directories, $moduleCounts.Files, $moduleCounts.Links, $moduleCounts.Registries, $moduleCounts.Services, $moduleCounts.Commands))
+                $lines.Add(('      状态（按已展开 {0} 项）：可处理 {1} · 缺失 {2} · 需管理员 {3} · 作用域外 {4} · 受保护 {5} · 失败 {6}' -f `
+                    $module.Expanded, $moduleCounts.WouldDelete, $moduleCounts.Missing, $moduleCounts.RequiresAdmin, $moduleCounts.ScopeExcluded, $moduleCounts.Protect, $moduleCounts.Error))
+                $lines.Add(('      风险/单位：{0}；内容未展开：只显示计划路径与条数（加 -FullPreview 可展开逐项明细）' -f (($moduleRiskTags | ForEach-Object { '[{0}]' -f $_ }) -join '')))
+                continue
+            }
+            $lines.Add(('[{0}] {1}{2}{3}（计划：{4} / 已展开 {5} 项 / {6}）' -f $module.Id, $module.Name, $moduleRiskText, $moduleFlags, $moduleLabel, $module.Expanded, $moduleTail))
+            $budget = if ($FullPreview) { [int]::MaxValue } else { [math]::Max(1, $PreviewLimit) }
+            $used = 0
+            $printedTargets = 0
+            foreach ($item in @($module.Items)) {
+                if ($used -ge $budget) { break }
+                $itemIndex = if ($indexByItem.ContainsKey($item)) { [int]$indexByItem[$item] } else { 0 }
+                $lines.Add((Format-WipePlanTargetLine -Item $item -FullPreview:$showRaw -Index $itemIndex))
+                $used++
+                $printedTargets++
+                $printedTargetsTotal++
+                $childEntries = @($item.Children)
+                if ($childEntries.Count -gt 0) {
+                    $shown = 0
+                    foreach ($child in $childEntries) {
+                        if ($used -ge $budget) { break }
+                        $lines.Add('      ' + (Format-WipePlanChildLine -Child $child -FullPreview:$showRaw))
+                        $used++
+                        $shown++
+                    }
+                    if ($item.ChildrenTruncated) {
+                        # 提前停止：剩余条目没有被枚举，不能给出精确条数
+                        $lines.Add('      … [未枚举] 其余未枚举（-FullPreview 完整枚举）')
+                    } else {
+                        $hiddenChildren = ($childEntries.Count - $shown) + [int]$item.OmittedChildren
+                        if ($hiddenChildren -gt 0 -and $used -lt $budget) {
+                            $lines.Add(('      … [截断] 其余 {0} 项，使用 -FullPreview 查看' -f $hiddenChildren))
+                        }
                     }
                 }
             }
-        }
-        # 截断区里已检查出的异常项必须显式可见，不能被「其余 N 项」一并折叠
-        $hiddenItems = @($module.Items | Select-Object -Skip $printedTargets)
-        $extraPrinted = 0
-        foreach ($hidden in @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' -or $_.Marker -eq '[ADMIN]' })) {
-            $lines.Add((Format-WipePlanTargetLine -Item $hidden -FullPreview:$FullPreview))
-            $extraPrinted++
-        }
-        if ($extraPrinted -gt 0) {
-            $lines.Add(('  ↑ 以上 {0} 项位于截断区，但属于失败/需管理员项，已强制显示' -f $extraPrinted))
-        }
-        $remainingTargets = [int][math]::Max(0, [int]$module.Expanded - $printedTargets - $extraPrinted)
-        if ($module.Omitted -gt 0) { $remainingTargets += [int]$module.Omitted }
-        if ($remainingTargets -gt 0 -or $module.Unenumerated) {
-            $hiddenError = @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' }).Count
-            $hiddenScope = @($hiddenItems | Where-Object { $_.Marker -eq '[SCOPE]' }).Count
-            $hiddenAdmin = @($hiddenItems | Where-Object { $_.Marker -eq '[ADMIN]' }).Count
-            $hiddenProtect = @($hiddenItems | Where-Object { $_.Marker -eq '[PROTECT]' }).Count
-            $hiddenMissing = @($hiddenItems | Where-Object { $_.Marker -eq '[MISSING]' }).Count
-            $statusNote = ''
-            $notes = @()
-            if ($hiddenError -gt 0) { $notes += ('失败 {0}' -f $hiddenError) }
-            if ($hiddenScope -gt 0) { $notes += ('作用域外 {0}' -f $hiddenScope) }
-            if ($hiddenAdmin -gt 0) { $notes += ('需管理员 {0}' -f $hiddenAdmin) }
-            if ($hiddenProtect -gt 0) { $notes += ('受保护 {0}' -f $hiddenProtect) }
-            if ($hiddenMissing -gt 0) { $notes += ('缺失 {0}' -f $hiddenMissing) }
-            if ($notes.Count -gt 0) { $statusNote = '（已检查项中：' + ($notes -join ' · ') + '）' }
-            if ($module.Omitted -gt 0) {
-                $statusNote += ('；另有 {0} 项未做存在性检查' -f $module.Omitted)
+            # 截断区里已检查出的异常项必须显式可见，不能被「其余 N 项」一并折叠
+            $hiddenItems = @($module.Items | Select-Object -Skip $printedTargets)
+            $extraPrinted = 0
+            foreach ($hidden in @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' -or $_.Marker -eq '[ADMIN]' })) {
+                $hiddenIndex = if ($indexByItem.ContainsKey($hidden)) { [int]$indexByItem[$hidden] } else { 0 }
+                $lines.Add((Format-WipePlanTargetLine -Item $hidden -FullPreview:$showRaw -Index $hiddenIndex))
+                $extraPrinted++
+                $printedTargetsTotal++
             }
-            if ($module.Unenumerated) {
-                $lines.Add(('  其余未枚举：本模块存在只读 Limit 提前停止的目录（已展开 {0} 项），-FullPreview 可完整枚举{1}' -f $module.Expanded, $statusNote))
-            } else {
-                $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看{1}' -f $remainingTargets, $statusNote))
+            if ($extraPrinted -gt 0) {
+                $lines.Add(('  ↑ 以上 {0} 项位于截断区，但属于失败/需管理员项，已强制显示' -f $extraPrinted))
+            }
+            $remainingTargets = [int][math]::Max(0, [int]$module.Expanded - $printedTargets - $extraPrinted)
+            if ($module.Omitted -gt 0) { $remainingTargets += [int]$module.Omitted }
+            if ($remainingTargets -gt 0 -or $module.Unenumerated) {
+                $hiddenError = @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' }).Count
+                $hiddenScope = @($hiddenItems | Where-Object { $_.Marker -eq '[SCOPE]' }).Count
+                $hiddenAdmin = @($hiddenItems | Where-Object { $_.Marker -eq '[ADMIN]' }).Count
+                $hiddenProtect = @($hiddenItems | Where-Object { $_.Marker -eq '[PROTECT]' }).Count
+                $hiddenMissing = @($hiddenItems | Where-Object { $_.Marker -eq '[MISSING]' }).Count
+                $statusNote = ''
+                $notes = @()
+                if ($hiddenError -gt 0) { $notes += ('失败 {0}' -f $hiddenError) }
+                if ($hiddenScope -gt 0) { $notes += ('作用域外 {0}' -f $hiddenScope) }
+                if ($hiddenAdmin -gt 0) { $notes += ('需管理员 {0}' -f $hiddenAdmin) }
+                if ($hiddenProtect -gt 0) { $notes += ('受保护 {0}' -f $hiddenProtect) }
+                if ($hiddenMissing -gt 0) { $notes += ('缺失 {0}' -f $hiddenMissing) }
+                if ($notes.Count -gt 0) { $statusNote = '（已检查项中：' + ($notes -join ' · ') + '）' }
+                if ($module.Omitted -gt 0) {
+                    $statusNote += ('；另有 {0} 项未做存在性检查' -f $module.Omitted)
+                }
+                if ($module.Unenumerated) {
+                    $lines.Add(('  [未枚举] 其余未枚举：本模块存在只读 Limit 提前停止的目录（已展开 {0} 项），-FullPreview 可完整枚举{1}' -f $module.Expanded, $statusNote))
+                } else {
+                    $lines.Add(('  [截断] 其余 {0} 项已省略，仍会一并删除（-FullPreview 查看）{1}' -f $remainingTargets, $statusNote))
+                }
             }
         }
     }
     $lines.Add('')
+    $notListed = [int][math]::Max(0, [int]$Plan.Total - $printedTargetsTotal)
+    $notListedText = if ($Plan.Unenumerated) { '至少 {0} 项' -f $notListed } else { '{0} 项' -f $notListed }
+    $lines.Add(('  对账：本页列出 {0} 项目标，未列出的 {1}也会一并删除（整目录按目录递归、逐项只删子项）' -f $printedTargetsTotal, $notListedText))
     $lines.Add(('  预览统计（按已展开 {0} 项）：可处理 {1} · 缺失 {2} · 需管理员 {3} · 作用域外 {4} · 受保护 {5} · 失败 {6}' -f `
         $Plan.Expanded, $counts.WouldDelete, $counts.Missing, $counts.RequiresAdmin, $counts.ScopeExcluded, $counts.Protect, $counts.Error))
     $lines.Add(('  文件合计 {0}（不含未展开/未枚举项）' -f (Format-WipePlanSize -Bytes $counts.FileBytes)))
     return @($lines)
+}
+
+# 按确认页展示顺序返回目标项（Stage 固定顺序 + 组内模块原顺序），供 V <序号> 使用
+function Get-WipePlanDisplayItems {
+    param([object]$Plan)
+    $result = New-Object System.Collections.Generic.List[object]
+    if (-not $Plan) { return [object[]]@() }
+    $modules = @($Plan.Modules)
+    $groupOrder = New-Object System.Collections.Generic.List[string]
+    foreach ($stageName in $script:WipePlanGroupOrder) {
+        if (@($modules | Where-Object { [string]$_.Group -eq $stageName }).Count -gt 0) { [void]$groupOrder.Add($stageName) }
+    }
+    foreach ($module in $modules) {
+        $moduleGroup = if ($module.Group) { [string]$module.Group } else { '未分组' }
+        if (-not $groupOrder.Contains($moduleGroup)) { [void]$groupOrder.Add($moduleGroup) }
+    }
+    $grouped = @{}
+    foreach ($module in $modules) {
+        $moduleGroup = if ($module.Group) { [string]$module.Group } else { '未分组' }
+        if (-not $grouped.ContainsKey($moduleGroup)) { $grouped[$moduleGroup] = New-Object System.Collections.Generic.List[object] }
+        [void]$grouped[$moduleGroup].Add($module)
+    }
+    foreach ($stageName in $groupOrder) {
+        foreach ($module in $grouped[$stageName]) {
+            foreach ($item in @($module.Items)) { [void]$result.Add($item) }
+        }
+    }
+    return [object[]]$result
 }
 
 # 打印确认页并返回计划对象（只读；可被 Invoke-WipeMain 与测试调用）
@@ -2633,12 +2899,13 @@ function Show-WipeConfirmationPreview {
         [object[]]$Modules = @(),
         [int]$PreviewLimit = 50,
         [switch]$FullPreview,
+        [switch]$RevealPaths,
         [switch]$Compact,
         [switch]$ExpandChildren = $true
     )
     $plan = Get-WipePlan -Modules $Modules -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -ExpandChildren:$ExpandChildren
     $script:LastPlan = $plan
-    $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -Compact:$Compact
+    $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -RevealPaths:$RevealPaths -Compact:$Compact
     foreach ($line in @($lines)) { Write-Host $line }
     return $plan
 }
@@ -4921,7 +5188,8 @@ function Invoke-WipeMain {
             Write-Host "[-Yes] 已跳过确认，开始执行..." -ForegroundColor Yellow
         }
         $confirmation = Resolve-WipeConfirmation -DryRun:$script:DryRun -TestMode:$script:TestMode `
-            -AutoConfirm:$script:Options.AutoConfirm -NonInteractive:$script:Options.NonInteractive
+            -AutoConfirm:$script:Options.AutoConfirm -NonInteractive:$script:Options.NonInteractive `
+            -Plan $script:LastPlan -PreviewLimit $script:PreviewLimit -FullPreview:$script:FullPreview
         switch ($confirmation) {
             'non-interactive-no-confirm' {
                 Write-Log "[ERROR] -NonInteractive 必须同时指定 -Yes 才能执行" -Level "Error"

@@ -1138,3 +1138,225 @@ Describe '预览枚举成本与输出口径（v2.5.0）' {
         ([regex]::Matches($function.Body.Extent.Text, 'foreach \(\$target in')).Count | Should -Be 1
     }
 }
+
+Describe '确认页 2.0：删除单位 / Stage / 风险标签（v2.6.0）' {
+    BeforeAll {
+        $script:AllowedUnits = @('整目录', '逐项', '单文件', '注册表键', '注册表值', '服务', '命令', '通配符')
+        $script:AllowedGroups = @('临时文件', '浏览器', '远程与凭据', '开发工具', '系统与日志', '应用与包')
+        $script:AllowedRisks = @('敏感', '不可恢复', '需管理员', '常规')
+        function Get-CatalogEntry {
+            param([string]$Module, [string]$Path)
+            return @($script:WipePlanCatalog[$Module] | Where-Object { [string]$_.Path -eq $Path })[0]
+        }
+        function New-MetadataPlanItem {
+            param([string]$Marker = '[PLAN]', [string]$Unit = '整目录', [object]$Risk = @(), [string]$Path = 'C:\x')
+            return [pscustomobject]@{
+                Module = 'MX'; Stage = 's'; Path = $Path; Action = 'DeletePath'; Kind = 'path'
+                Type = '目录'; Status = 'would-delete'; Marker = $Marker; Detail = ''
+                ValueName = ''; Unit = $Unit; Group = '临时文件'; Risk = @($Risk)
+                SizeBytes = $null; EntryCount = $null; EntryCountTruncated = $false
+                Children = @(); OmittedChildren = 0; ChildrenTruncated = $false
+            }
+        }
+    }
+
+    It '每条目录条目都有 Unit / Group / Risk，且取值在允许集合内' {
+        foreach ($moduleId in $script:WipePlanCatalog.Keys) {
+            $entries = @($script:WipePlanCatalog[$moduleId])
+            $entries.Count | Should -BeGreaterThan 0 -Because "$moduleId 应有计划条目"
+            foreach ($entry in $entries) {
+                $entry.ContainsKey('Unit') | Should -BeTrue -Because "$moduleId 的 $($entry.Path) 缺 Unit"
+                $entry.ContainsKey('Group') | Should -BeTrue -Because "$moduleId 的 $($entry.Path) 缺 Group"
+                $entry.ContainsKey('Risk') | Should -BeTrue -Because "$moduleId 的 $($entry.Path) 缺 Risk"
+                ($script:AllowedUnits -contains [string]$entry.Unit) | Should -BeTrue -Because "$moduleId 的 $($entry.Path) Unit=$($entry.Unit)"
+                ($script:AllowedGroups -contains [string]$entry.Group) | Should -BeTrue -Because "$moduleId 的 $($entry.Path) Group=$($entry.Group)"
+                @($entry.Risk).Count | Should -BeGreaterThan 0 -Because "$moduleId 的 $($entry.Path) 至少要有风险标签或 [常规]"
+                foreach ($risk in @($entry.Risk)) {
+                    ($script:AllowedRisks -contains [string]$risk) | Should -BeTrue -Because "$moduleId 的 $($entry.Path) 风险标签 $risk 非法"
+                }
+            }
+            @($entries | ForEach-Object { [string]$_.Group } | Select-Object -Unique).Count | Should -Be 1 -Because "$moduleId 不应跨 Stage"
+        }
+    }
+
+    It '删除单位与真实删除语义一致（目录 / children / 文件 / 注册表 / 服务 / 命令 / 通配符）' {
+        (Get-CatalogEntry 'M07' '%LOCALAPPDATA%\Google\Chrome\User Data').Unit | Should -Be '整目录'
+        (Get-CatalogEntry 'M15' '%USERPROFILE%\.ssh').Unit | Should -Be '逐项'
+        (Get-CatalogEntry 'M14' '%APPDATA%\PremiumSoft').Unit | Should -Be '逐项'
+        (Get-CatalogEntry 'M15' '%APPDATA%\WinSCP\WinSCP.ini').Unit | Should -Be '单文件'
+        (Get-CatalogEntry 'M04' '%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt').Unit | Should -Be '单文件'
+        (Get-CatalogEntry 'M15' 'HKCU:\Software\SimonTatham\PuTTY\Sessions').Unit | Should -Be '注册表键'
+        (Get-CatalogEntry 'M20' 'HKCU:\Software\Microsoft\Internet Explorer\Main').Unit | Should -Be '注册表值'
+        (Get-CatalogEntry 'M20' 'TokenBroker').Unit | Should -Be '服务'
+        (Get-CatalogEntry 'M20' '系统事件日志（Application/Security/System 等）').Unit | Should -Be '命令'
+        (Get-CatalogEntry 'M01' '%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db').Unit | Should -Be '通配符'
+        (Get-CatalogEntry 'M21' 'WSL 发行版').Unit | Should -Be '命令'
+
+        foreach ($moduleId in $script:WipePlanCatalog.Keys) {
+            foreach ($entry in @($script:WipePlanCatalog[$moduleId])) {
+                $kind = if ($entry.Kind) { [string]$entry.Kind } else { 'path' }
+                $unit = [string]$entry.Unit
+                switch ($kind) {
+                    'children' { $unit | Should -Be '逐项' -Because "$moduleId $($entry.Path) 是逐项删除" }
+                    'registry' { $unit | Should -Be '注册表键' -Because "$moduleId $($entry.Path) 是注册表键" }
+                    'registryValue' { $unit | Should -Be '注册表值' -Because "$moduleId $($entry.Path) 是注册表值" }
+                    'service' { $unit | Should -Be '服务' -Because "$moduleId $($entry.Path) 是服务" }
+                    'command' { $unit | Should -Be '命令' -Because "$moduleId $($entry.Path) 是命令" }
+                    'wildcard' { $unit | Should -Be '通配符' -Because "$moduleId $($entry.Path) 是通配符" }
+                    'wsl' { $unit | Should -Be '命令' -Because "$moduleId $($entry.Path) 是 WSL 命令" }
+                    'dynamic' { ($script:AllowedUnits -contains $unit) | Should -BeTrue -Because "$moduleId $($entry.Path) 是动态条目" }
+                    default { ($unit -in @('整目录', '单文件')) | Should -BeTrue -Because "$moduleId $($entry.Path) 必须是整目录或单文件" }
+                }
+            }
+        }
+    }
+
+    It '模块风险标签来自目录元数据；无特殊风险时明确显示 [常规]' {
+        $m03 = @($script:WipePlanCatalog['M03'] | ForEach-Object { @($_.Risk) })
+        ($m03 -contains '常规') | Should -BeTrue
+        $m15 = @($script:WipePlanCatalog['M15'] | ForEach-Object { @($_.Risk) })
+        ($m15 -contains '敏感') | Should -BeTrue
+        ($m15 -contains '不可恢复') | Should -BeTrue
+        $m20 = @($script:WipePlanCatalog['M20'] | ForEach-Object { @($_.Risk) })
+        ($m20 -contains '需管理员') | Should -BeTrue
+
+        Reset-PlanState
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M01') -PreviewLimit 2
+        $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 2 -Compact) -join "`n"
+        $text | Should -Match '\[M01\].*\[常规\]'
+        $text | Should -Match '风险/单位：\[常规\]'
+    }
+
+    It '确认页按 Stage 分组，组内保留模块顺序，并给出 Stage/模块/目标/敏感项汇总' {
+        Reset-PlanState
+        $plan = Get-WipePlan -Modules @((Get-PlanModule 'M01'), (Get-PlanModule 'M07'), (Get-PlanModule 'M15')) -PreviewLimit 3
+        $plan.StageCount | Should -Be 3
+        $plan.ModuleCount | Should -Be 3
+        (@($plan.Stages) -join ',') | Should -Be '临时文件,浏览器,远程与凭据'
+        $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit 3
+        $text = ($lines -join "`n")
+        $text | Should -Match '总览：3 个 Stage · 3 个模块 · .* 敏感项 \d+ 项'
+        $text | Should -Match 'Stage 1/3：临时文件'
+        $text | Should -Match 'Stage 2/3：浏览器'
+        $text | Should -Match 'Stage 3/3：远程与凭据'
+        $text.IndexOf('Stage 1/3：临时文件') | Should -BeLessThan $text.IndexOf('Stage 2/3：浏览器')
+        $text.IndexOf('Stage 2/3：浏览器') | Should -BeLessThan $text.IndexOf('Stage 3/3：远程与凭据')
+        $text | Should -Match '对账：本页列出 \d+ 项目标，未列出的 .*也会一并删除'
+    }
+
+    It '目标行显示删除单位、序号与风险标签；状态标签覆盖链接/作用域外/受保护/需管理员' {
+        $line = Format-WipePlanTargetLine -Item (New-MetadataPlanItem -Unit '整目录' -Risk @('敏感', '不可恢复')) -Index 7
+        $line | Should -Match '^  \[PLAN\] #7 \[整目录\]'
+        $line | Should -Match '\[敏感\]\[不可恢复\]'
+
+        (Format-WipePlanTargetLine -Item (New-MetadataPlanItem -Marker '[LINK]' -Unit '整目录' -Risk @()) -Index 1) | Should -Match '\[链接\]'
+        (Format-WipePlanTargetLine -Item (New-MetadataPlanItem -Marker '[SCOPE]' -Unit '整目录' -Risk @()) -Index 2) | Should -Match '\[作用域外\]'
+        (Format-WipePlanTargetLine -Item (New-MetadataPlanItem -Marker '[PROTECT]' -Unit '整目录' -Risk @()) -Index 3) | Should -Match '\[受保护\]'
+        (Format-WipePlanTargetLine -Item (New-MetadataPlanItem -Marker '[ADMIN]' -Unit '服务' -Risk @()) -Index 4) | Should -Match '\[需管理员\]'
+    }
+}
+
+Describe '确认页 2.0：R/V 交互与脱敏（v2.6.0）' {
+    BeforeEach {
+        Reset-PlanState
+        Mock Test-Path {
+            param($LiteralPath)
+            return $script:FakeItems.ContainsKey([string]$LiteralPath)
+        } -ParameterFilter { $LiteralPath }
+        Mock Get-Item {
+            param($LiteralPath)
+            $key = [string]$LiteralPath
+            if (-not $script:FakeItems.ContainsKey($key)) { throw "Cannot find path '$key' because it does not exist." }
+            return $script:FakeItems[$key]
+        } -ParameterFilter { $LiteralPath }
+        Mock Get-ChildItem {
+            param($LiteralPath)
+            $key = [string]$LiteralPath
+            if ($script:FakeChildren.ContainsKey($key)) {
+                return @($script:FakeChildren[$key] | ForEach-Object { if ($_ -is [string]) { $script:FakeItems[$_] } else { $_ } })
+            }
+            return @()
+        } -ParameterFilter { $LiteralPath }
+
+        $script:SshDir = 'C:\Users\tester\.ssh'
+        $children = @()
+        foreach ($i in 1..6) {
+            $child = Join-PlanPath $script:SshDir ("key{0:D2}" -f $i)
+            $children += $child
+            Add-FakePlanItem -Path $child -Kind File -Size (100 * $i)
+        }
+        Add-FakePlanItem -Path $script:SshDir -Kind Directory -Children $children
+    }
+
+    It '默认输出不含真实用户名 / SID / 用户路径' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
+        $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5) -join "`n"
+        $text | Should -Not -Match 'tester'
+        $text | Should -Not -Match 'PC-TEST'
+        $text | Should -Not -Match 'S-1-5-21-1111-2222-3333-1001'
+        $text | Should -Not -Match ([regex]::Escape('C:\Users\tester'))
+        $text | Should -Match '%USERPROFILE%'
+    }
+
+    It 'R 只把当前屏幕切换为真实路径；V <序号> 只打印单项真实路径；计划对象不变' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
+        $beforePath = [string]$plan.Items[0].Path
+        $script:Answers = New-Object System.Collections.Queue
+        $script:Answers.Enqueue('R') | Out-Null
+        $script:Answers.Enqueue('V 1') | Out-Null
+        $script:Answers.Enqueue('N') | Out-Null
+        $script:RawLines = New-Object System.Collections.Generic.List[string]
+
+        $result = Resolve-WipeConfirmation -Plan $plan -PreviewLimit 5 `
+            -ReadHostAction { $script:Answers.Dequeue() } `
+            -RawWriter { param($line) [void]$script:RawLines.Add([string]$line) }
+        $result | Should -Be 'cancelled'
+        $rawText = ($script:RawLines -join "`n")
+        $rawText | Should -Match ([regex]::Escape($beforePath))
+        $rawText | Should -Match 'R：当前屏幕显示原始路径'
+        $rawText | Should -Match '\[敏感\]'
+        [string]$plan.Items[0].Path | Should -Be $beforePath
+        $defaultText = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5) -join "`n"
+        $defaultText | Should -Not -Match 'tester'
+        $defaultText | Should -Not -Match ([regex]::Escape('C:\Users\tester'))
+    }
+
+    It '-Yes / -NonInteractive 不提示、不输出真实路径' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
+        $script:RawLines = New-Object System.Collections.Generic.List[string]
+        $reader = { throw '不应在 -Yes / -NonInteractive 下提示' }
+        (Resolve-WipeConfirmation -AutoConfirm $true -Plan $plan -ReadHostAction $reader -RawWriter { param($line) [void]$script:RawLines.Add([string]$line) }) | Should -Be 'proceed'
+        (Resolve-WipeConfirmation -NonInteractive $true -Plan $plan -ReadHostAction $reader -RawWriter { param($line) [void]$script:RawLines.Add([string]$line) }) | Should -Be 'non-interactive-no-confirm'
+        $script:RawLines.Count | Should -Be 0
+
+        $compact = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5 -Compact) -join "`n"
+        @($compact -split "`n" | Where-Object { $_ -match '^  \[(PLAN|LINK|SCOPE|PROTECT|ADMIN|MISSING|ERROR)\]' }).Count | Should -Be 0
+        $compact | Should -Not -Match 'tester'
+    }
+
+    It '已知未展开项标 [截断] 并给出剩余数量' {
+        $items = @()
+        foreach ($i in 1..5) {
+            $items += (New-Object psobject -Property @{
+                Module = 'MX'; Stage = 's'; Path = ("C:\x\{0}" -f $i); Action = 'DeletePath'; Kind = 'path'
+                Type = '文件'; Status = 'would-delete'; Marker = '[PLAN]'; Detail = ''
+                ValueName = ''; Unit = '单文件'; Group = '临时文件'; Risk = @('常规')
+                SizeBytes = 10; EntryCount = $null; EntryCountTruncated = $false
+                Children = @(); OmittedChildren = 0; ChildrenTruncated = $false
+            })
+        }
+        $counts = Get-WipePlanSummary -Items $items
+        $module = [pscustomobject]@{ Id = 'MX'; Name = 'X'; Group = '临时文件'; Risks = @('常规'); Total = 20; Expanded = 5; Omitted = 15; Unenumerated = $false; Items = $items; Counts = $counts }
+        $plan = [pscustomobject]@{ Modules = @($module); Items = $items; Total = 20; Expanded = 5; Omitted = 15; Unenumerated = $false; Counts = $counts; StageCount = 1; ModuleCount = 1; SensitiveTargets = 0 }
+        $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5) -join "`n"
+        $text | Should -Match '\[截断\] 其余 15 项已省略，仍会一并删除'
+        $text | Should -Match '对账：本页列出 5 项目标，未列出的 15 项也会一并删除'
+    }
+
+    It '目录提前停止时标 [未枚举]' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
+        $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5) -join "`n"
+        $text | Should -Match '\[未枚举\]'
+        $text | Should -Match '其余未枚举'
+    }
+}
