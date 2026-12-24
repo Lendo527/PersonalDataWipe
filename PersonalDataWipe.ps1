@@ -86,8 +86,12 @@
     兼容旧参数：强制不启动 transcript（默认行为）。与 -Transcript 同时使用时以本开关为准。
 
 .PARAMETER FullReport
-    仅与 -DryRun 配合：报告中保留原始路径（含用户名/机器名），并在报告首行提示含个人数据。
-    默认报告与控制台使用与日志一致的脱敏口径。
+    在计划报告（-DryRun）与逐目标结果文件（*.results.json）中保留原始路径（含用户名/机器名），
+    并在文件首部提示含个人数据。默认报告/结果/控制台使用与日志一致的脱敏口径。
+
+.PARAMETER ResultPath
+    逐目标结果文件（personaldatawipe.results/v1，JSON）的输出路径，扩展名必须是 .json。
+    默认写到与结构化摘要同目录的 *.results.json；结果含个人数据位置，请勿外发。
 
 .PARAMETER MaxReportTargets
     仅与 -DryRun 配合：报告中逐目标明细的最大条数（默认 5000）。超出部分只计入汇总，
@@ -144,13 +148,14 @@ param(
     [int]$MaxReportTargets = 5000,
     [int]$PreviewLimit = 50,
     [switch]$FullPreview,
-    [string]$LogPath
+    [string]$LogPath,
+    [string]$ResultPath
 )
 
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.7.0"
+$script:Version = "2.8.0"
 $script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -172,6 +177,18 @@ $script:DoctorMode = $false
 $script:DryRunTargets = New-Object System.Collections.Generic.List[object]
 $script:DryRunFullReport = $false
 $script:DryRunMaxTargets = 5000
+# 逐目标结果（personaldatawipe.results/v1）：内存保留原始路径，写盘时默认脱敏
+$script:ResultsSchema = 'personaldatawipe.results/v1'
+$script:ResultTargets = New-Object System.Collections.Generic.List[object]
+$script:ResultIdCounters = @{}
+$script:ResultPath = $ResultPath
+$script:ResultFile = $null
+$script:WipeResultStatuses = @('deleted', 'skipped', 'failed', 'protected', 'out-of-scope', 'not-found', 'planned')
+$script:WipeResultUnits = @(
+    'path', 'link', 'registry-key', 'registry-value', 'wildcard', 'service', 'process',
+    'appx', 'event-log', 'wsl', 'wsl-git-config', 'credential', 'vault', 'command',
+    'recycle-bin', 'secure-erase', 'vss', 'other'
+)
 $script:CurrentModule = $null
 $script:ReportPath = $null
 $script:SummaryFile = $null
