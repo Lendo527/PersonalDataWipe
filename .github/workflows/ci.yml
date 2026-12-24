@@ -24,9 +24,11 @@ jobs:
           - name: Windows PowerShell 5.1
             shell: powershell
             expected_major: 5
+            module_dir: Documents/WindowsPowerShell/Modules
           - name: PowerShell 7
             shell: pwsh
             expected_major: 7
+            module_dir: Documents/PowerShell/Modules
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -67,14 +69,37 @@ jobs:
           if ($failed -gt 0) { throw "$failed test file(s) have parse errors" }
           Write-Host "Test file parse OK"
 
-      - name: 安装 Pester 5
+      # 5.1 / 7 各自一份缓存键，命中时跳过联网安装
+      - name: 缓存 Pester 模块
+        id: pester-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/${{ matrix.module_dir }}
+          key: pester-${{ runner.os }}-${{ matrix.shell }}-5.9.2
+
+      - name: 确保 Pester 5 可用（缓存未命中时回退安装）
         run: |
+          $pester = Get-Module -ListAvailable Pester |
+            Where-Object { $_.Version.Major -eq 5 } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+          if ($pester) {
+            Write-Host "Pester $($pester.Version) 已可用（缓存命中或预装）: $($pester.ModuleBase)"
+            return
+          }
+          Write-Host "缓存未命中，联网安装 Pester 5.9.2"
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
             Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null
           }
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
-          Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber
+          Install-Module Pester -RequiredVersion 5.9.2 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber -ErrorAction Stop
+          $installed = Get-Module -ListAvailable Pester |
+            Where-Object { $_.Version.Major -eq 5 } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+          if (-not $installed) { throw "Pester 5 安装失败（不允许静默跳过测试）" }
+          Write-Host "Pester $($installed.Version) 安装完成"
 
       - name: 运行 Pester（只读，不执行任何清理）
         run: |
@@ -89,6 +114,74 @@ jobs:
           $config.Run.Exit = $true
           $config.Output.Verbosity = 'Detailed'
           Invoke-Pester -Configuration $config
+
+  smoke:
+    name: Windows DryRun smoke（只读）
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: sentinel + -DryRun + -Modules "" 断言
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sentinelFile = Join-Path $env:TEMP ('pdw-smoke-sentinel-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+          Set-Content -LiteralPath $sentinelFile -Value 'personal-data-do-not-delete'
+          $regKey = 'HKCU:\Software\PersonalDataWipeSmoke'
+          New-Item -Path $regKey -Force | Out-Null
+          New-ItemProperty -Path $regKey -Name 'Sentinel' -Value 'keep' -PropertyType String -Force | Out-Null
+
+          $reportPath = Join-Path $env:TEMP ('pdw-smoke-report-{0}.json' -f [guid]::NewGuid().ToString('N'))
+          $logDir = Join-Path $env:ProgramData 'PersonalDataWipe\Logs'
+          $logsBefore = @()
+          if (Test-Path -LiteralPath $logDir) {
+            $logsBefore = @(Get-ChildItem -LiteralPath $logDir -Filter *.log -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty FullName)
+          }
+
+          $output = & .\PersonalDataWipe.ps1 -DryRun -NonInteractive -Yes -Modules M01,M03 -PreviewLimit 5 -ReportPath $reportPath 2>&1
+          $code = $LASTEXITCODE
+          $text = ($output | ForEach-Object { "$_" }) -join "`n"
+          Write-Host $text
+
+          if (-not (Test-Path -LiteralPath $sentinelFile)) { throw "DryRun 删除了 sentinel 文件: $sentinelFile" }
+          if (-not (Test-Path -LiteralPath $regKey)) { throw "DryRun 删除了 sentinel 注册表键: $regKey" }
+          if ($code -ne 0) { throw "DryRun 退出码 $code，期望 0（M01/M03 只读枚举不应有失败项）" }
+          if ($text -notmatch 'DRY-RUN') { throw '控制台缺少 DRY-RUN 标记' }
+          if ($text -notmatch '计划') { throw '控制台缺少计划摘要' }
+          if (-not (Test-Path -LiteralPath $reportPath)) { throw "DryRun 未生成报告: $reportPath" }
+          $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $report.Summary) { throw 'DryRun 报告缺少 Summary 字段' }
+          $expectedVersion = (Select-String -Path ./VERSION -Pattern '^版本号:\s*(\d+\.\d+\.\d+)' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($report.Version -ne $expectedVersion) { throw "DryRun 报告版本 $($report.Version) 与 VERSION ($expectedVersion) 不一致" }
+
+          $logsAfter = @()
+          if (Test-Path -LiteralPath $logDir) {
+            $logsAfter = @(Get-ChildItem -LiteralPath $logDir -Filter *.log -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty FullName)
+          }
+          $newLogs = @($logsAfter | Where-Object { $logsBefore -notcontains $_ })
+          if ($newLogs.Count -gt 0) { throw "DryRun 不应写 transcript，但发现新日志: $($newLogs -join ', ')" }
+
+          # -Modules "" 属于前置检查失败，退出码必须是 4
+          $emptyOutput = & .\PersonalDataWipe.ps1 -Modules "" -NonInteractive -Yes -DryRun 2>&1
+          $emptyCode = $LASTEXITCODE
+          Write-Host (($emptyOutput | ForEach-Object { "$_" }) -join "`n")
+          if ($emptyCode -ne 4) { throw "空模块选择退出码 $emptyCode，期望 4" }
+
+          # 复核 sentinel 仍未被删除（两次运行之后）
+          if (-not (Test-Path -LiteralPath $sentinelFile)) { throw 'sentinel 文件在第二次运行后被删除' }
+          Write-Host 'SMOKE OK: sentinel 保留、无 transcript、报告已生成、退出码 0 / 4 符合契约'
+
+      - name: 清理 smoke 现场
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -LiteralPath $env:TEMP -Filter 'pdw-smoke-*' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path 'HKCU:\Software\PersonalDataWipeSmoke' -Recurse -Force -ErrorAction SilentlyContinue
 
   release-gate:
     name: 发布闸门（版本 / 换行 / 编码）
@@ -127,7 +220,7 @@ jobs:
   checksums:
     name: SHA256SUMS
     runs-on: ubuntu-latest
-    needs: [pester, release-gate]
+    needs: [pester, release-gate, smoke]
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -150,7 +243,7 @@ jobs:
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [pester, release-gate, checksums]
+    needs: [pester, release-gate, checksums, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write

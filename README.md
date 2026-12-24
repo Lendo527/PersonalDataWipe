@@ -5,7 +5,7 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.5.0
+- **版本**: v2.5.1
 - **发布日期**: 2026-12-24
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
@@ -27,6 +27,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.5.1 修复摘要](#251-修复摘要)
 - [2.5.0 修复摘要](#250-修复摘要)
 - [2.4.0 修复摘要](#240-修复摘要)
 - [2.3.0 修复摘要](#230-修复摘要)
@@ -578,6 +579,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 
 ---
 
+## 2.5.1 修复摘要
+
+v2.5.1（第 3 轮修复 C）只改**测试真实性与 CI 可信度**，**不改删除逻辑、不扩大删除范围、不改退出码契约**；脚本仅新增一个可选参数（见第 3 条）。
+
+1. **Golden 测试不再“掏空”**：删除原先全局 `Mock Test-Path { $false }` 的做法。现在按 `WipePlanCatalog` 为 21 个模块逐个播种一份“真实存在”的假文件系统 / 假注册表（临时目录、测试注册表键模型），模块的 `Test-Path` / `Get-Item` / `Get-ChildItem` / `Get-ItemProperty` 只对命中的目标返回结果；断言目录里的每个静态目标都被发现并交给对应删除原语，mock 原语不再自增统计，统计只来自模块自身逻辑。
+2. **补齐行为测试**：`Remove-PathWildcard`（有匹配 / 无匹配 / 枚举失败 / 非法模式）、删除重试（首次失败第二次成功、超过 3 次）、`Invoke-NativeCommand`（退出码 0 / 非 0 / 异常 / 复位 `LASTEXITCODE` / 超时）、服务停止失败与按原状态恢复、Appx 清单不可用 / 重注册失败 / 删除后清单消失 / 测试模式 planned。
+3. **`Invoke-NativeCommand` 新增可选 `-TimeoutSeconds`**（默认 `0` = 不限制，既有调用行为不变）：超时后在后台作业中终止并返回 `Code = -2`，避免 `wevtutil` / `wsl` / `cmdkey` 卡死整轮清理。内部 `Clear-WipeRecycleBin` / `Invoke-M02RecycleBin` 新增可选 `-Shell` 用于测试注入假 COM（默认 `$null` → 真实 `Shell.Application`）。
+4. **计划目录双向一致（AST）**：从模块源码 AST 提取删除目标，覆盖 `@(...) | ForEach-Object { Remove-* -Path $_ }` 数组风格、`Join-Path`（Steam）、通配符、`Remove-RegistryKey` 与 `Remove-ItemProperty` 注册表值；同时做「目录 → 模块」与「模块 → 目录」双向断言，要求静态条目 100% 对齐。`dynamic` 条目必须在测试中显式登记并具备模块存在性锚点（不再是“跳过就算过”），共提取并核对 300+ 条静态目标。
+5. **Windows `-DryRun` smoke**：`windows-latest` 上创建 sentinel 文件与注册表值，执行 `-DryRun -NonInteractive -Yes -Modules M01,M03`，断言 sentinel 未删、未写 transcript、报告 JSON 生成、退出码为 0，且控制台含计划摘要；再执行 `-Modules ""` 断言退出码为 4。该作业与 Pester、发布闸门同为 Release 的前置依赖。
+6. **CI 缓存**：Pester 模块按 PowerShell 5.1 / 7 分别缓存（缓存键含 shell 与固定 Pester 版本），命中时跳过联网安装；缓存未命中或模块不可用时回退安装，安装失败直接失败，不会假绿。发布闸门与 `SHA256SUMS.txt` 校验保持不变。
+
+### 升级注意（2.5.1）
+
+- 与 2.5.0 相比**没有任何面向使用者的行为变化**：参数、删除集合、删除顺序、退出码、DryRun 报告结构均一致。
+- v2.5.0 的 tag 指向 `738c327`，其后 main 上还有一个 docs 提交；v2.5.1 从最新 main 发布，tag 与 HEAD 对齐，便于校验和与 Release 资产一一对应。
+- 新增的 `-TimeoutSeconds` 只有显式传参时才生效，默认不限制，不影响现有调用。
+
+---
+
 ## 2.5.0 修复摘要
 
 v2.5.0（第 3 轮修复 B）聚焦「预览成本与输出口径」，**不改变删除集合**（真实运行的枚举与删除路径/顺序未变）。
@@ -697,10 +717,11 @@ v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没�
 - 路径边界（`.`、相对路径、盘符根、系统目录、通配符、上跳、junction）
 - 默认作用域与 `-AllUsers` / `-SystemWide` / `-IncludeOtherDrives` / `-IncludeRemovable` 开关
 - `-Modules` / `-Exclude` 选择、名称匹配、非法名称与排除优先
-- **模块 golden**：真正调用 21 个 `Invoke-Mxx`，mock 文件/注册表/服务/进程/Appx/WSL，断言每个模块被执行、顺序、统计与退出码一致
-- **行为分支**：进程 kill / 等待超时 / 拒绝退出，服务停止失败与按原状态恢复，事件日志成功/失败/上限，WSL 探测/删除/复检，Appx 重置状态接线
+- **模块 golden（v2.5.1 重写）**：真正调用 21 个 `Invoke-Mxx`，按 `WipePlanCatalog` 为每个模块播种“真实存在”的假文件系统 / 假注册表（临时目录、测试注册表键模型），模块的 `Test-Path` / `Get-Item` / `Get-ChildItem` / `Get-ItemProperty` 只对命中目标返回结果；断言目录中每个静态目标都被发现并交给删除原语、`Stats.Failed = 0`、mock 原语不自增统计，并额外断言 18 个数据模块合计覆盖 300+ 条静态目标。回收站用注入的假 `Shell.Application` 验证条目发现，M20 在测试模式验证计划目标与“不写 HKCU 注册表”，M21 验证 15 项计划 / 16 项 DryRun 目标
+- **行为分支**：`Remove-PathWildcard`（有匹配 / 无匹配 / 枚举失败 / 非法模式）、删除重试（首次失败第二次成功、超过 3 次）、进程 kill / 等待超时 / 拒绝退出，服务停止失败与按原状态恢复，事件日志成功/失败/上限，`Invoke-NativeCommand`（退出码 0 / 非 0 / 异常 / `LASTEXITCODE` 复位 / `-TimeoutSeconds` 超时），WSL 探测/删除/复检，Appx 重置状态接线与清单失败路径
 - `-DryRun` 目标记录、四种状态、默认脱敏、`-FullReport`、`-MaxReportTargets` 截断、JSON/文本报告
-- **确认页计划枚举**：M07/M15/M19 顶层展开（文件大小、子目录条目数）、链接不跟随、`-PreviewLimit` 提前停止、`-FullPreview` 完整枚举与原始路径、默认脱敏、`-Yes` 汇总、DryRun 零副作用、枚举失败不中断、计划目录与模块字面量一致性
+- **确认页计划枚举**：M07/M15/M19 顶层展开（文件大小、子目录条目数）、链接不跟随、`-PreviewLimit` 提前停止、`-FullPreview` 完整枚举与原始路径、默认脱敏、`-Yes` 汇总、DryRun 零副作用、枚举失败不中断
+- **计划目录双向一致（v2.5.1，AST）**：从模块源码 AST 提取删除目标，覆盖 `@(...) | ForEach-Object { Remove-* -Path $_ }` 数组风格、`Join-Path`（Steam `config` / `loginusers.vdf` / `ssfn*`）、通配符、`Remove-RegistryKey` 与 `Remove-ItemProperty` 注册表值；同时断言「目录 → 模块」与「模块 → 目录」，静态条目必须 100% 对齐；`dynamic` 条目显式登记并要求模块存在性锚点
 - **确认页补报（v2.4.0）**：Appx 按实际包逐项、HKU SID 展开、IE `Identity` 值、Steam `loginusers.vdf` / `ssfn*`；截断区 `[ERROR]` / `[ADMIN]` 强制显示
 - **预览成本与口径（v2.5.0）**：5000 条大目录的提前停止计数、`-FullPreview` 完整枚举、汇总模式不展开、计划只生成一次（DryRun 复用同一份枚举）、`List[object]` 顺序/统计、类型与状态分项求和、`Get-DryRunModuleSummary` 单次遍历
 - transcript 默认关闭、`-Transcript` 显式开启、与 `-NoTranscript`/`-DryRun` 的组合规则
@@ -721,14 +742,22 @@ Import-Module Pester
 Invoke-Pester ./tests
 ```
 
-CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.1）与 `pwsh`（7）矩阵，分别执行语法解析与 Pester 5。**CI 只做解析、dot-source 与 mock 测试，不执行真实清理**。
+CI：`.github/workflows/ci.yml` 在 `windows-latest` 上使用 `powershell`（5.1）与 `pwsh`（7）矩阵，分别执行语法解析与 Pester 5。Pester 模块按 PowerShell 版本分别缓存（缓存键含 shell 与固定 Pester 版本），命中时跳过联网安装，未命中/缓存不可用时回退 `Install-Module`，安装失败会让作业失败（不会假绿）。**CI 的 Pester 只做解析、dot-source 与 mock 测试，不执行真实清理**。
+
+Windows `-DryRun` smoke（`smoke` 作业，同样在 `windows-latest`）：
+
+1. 在 `%TEMP%` 创建 sentinel 文件、在 `HKCU:\Software\PersonalDataWipeSmoke` 创建 sentinel 注册表值；
+2. 执行 `.\PersonalDataWipe.ps1 -DryRun -NonInteractive -Yes -Modules M01,M03 -PreviewLimit 5 -ReportPath <temp>\dryrun.json`，断言：sentinel 文件与注册表值都还在、没有 transcript / 日志文件、报告 JSON 生成且含 `Summary`、退出码为 0、控制台输出含 `DRY-RUN` 与计划摘要；
+3. 再执行 `.\PersonalDataWipe.ps1 -Modules ""`，断言退出码为 4（模块选择为空）。
+
+smoke 只做只读枚举，不删除任何真实数据。
 
 发布闸门（任何 push / PR 都会运行）：
 
 - `.github/scripts/verify-release.ps1` 校验 **脚本 `$script:Version` ↔ VERSION ↔ README 版本行 ↔ README 发布日期**；tag 推送时额外校验 **tag 名 ↔ 脚本版本**
 - 换行/编码门禁：脚本/文档必须是 **LF**，`PersonalDataWipe.ps1` 必须带 UTF-8 BOM（`.gitattributes` 固定）
 - `checksums` 作业生成 `SHA256SUMS.txt` 后立即执行 `sha256sum -c` 自校验
-- `release` 作业依赖 `release-gate` 与 `checksums`，上传前再次 `sha256sum -c`，并校验仓库中提交的 `SHA256SUMS.txt` 与本次构建一致；**闸门不通过不会上传资产**
+- `release` 作业依赖 `release-gate`、`checksums` 与 Windows `smoke`，上传前再次 `sha256sum -c`，并校验仓库中提交的 `SHA256SUMS.txt` 与本次构建一致；**闸门不通过不会上传资产**
 
 发布产物：
 

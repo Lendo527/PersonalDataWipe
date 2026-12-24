@@ -142,7 +142,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.5.0"
+$script:Version = "2.5.1"
 $script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -2669,12 +2669,48 @@ function Write-ModuleHeader {
 }
 
 # ========== 辅助：原生命令统一包装（复位并校验退出码）==========
+# -TimeoutSeconds 默认 0 = 不限制（保持既有行为）；>0 时在后台作业中运行，
+# 超时后停止作业并返回 Code = -2，避免 wevtutil / wsl / cmdkey 卡死整轮清理。
 function Invoke-NativeCommand {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$Arguments = @(),
-        [int[]]$SuccessExitCodes = @(0)
+        [int[]]$SuccessExitCodes = @(0),
+        [int]$TimeoutSeconds = 0
     )
+    if ($TimeoutSeconds -gt 0) {
+        $job = $null
+        try {
+            $job = Start-Job -ScriptBlock {
+                param($CommandPath, $CommandArgs)
+                $global:LASTEXITCODE = 0
+                $out = @(& $CommandPath @CommandArgs 2>&1)
+                [pscustomobject]@{ Code = $global:LASTEXITCODE; Output = $out }
+            } -ArgumentList $FilePath, $Arguments
+            if (-not (Wait-Job -Job $job -Timeout $TimeoutSeconds)) {
+                Stop-Job -Job $job -ErrorAction SilentlyContinue
+                return [pscustomobject]@{
+                    Ok     = $false
+                    Code   = -2
+                    Output = @("命令超时（${TimeoutSeconds}s）: $FilePath")
+                }
+            }
+            $result = @(Receive-Job -Job $job)
+            if ($result.Count -eq 0) {
+                return [pscustomobject]@{ Ok = $false; Code = -1; Output = @('命令未返回结果') }
+            }
+            $code = [int]$result[-1].Code
+            return [pscustomobject]@{
+                Ok     = ($SuccessExitCodes -contains $code)
+                Code   = $code
+                Output = @($result[-1].Output)
+            }
+        } catch {
+            return [pscustomobject]@{ Ok = $false; Code = -1; Output = @("$($_.Exception.Message)") }
+        } finally {
+            if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+        }
+    }
     $global:LASTEXITCODE = 0
     try {
         $output = @(& $FilePath @Arguments 2>&1)
@@ -3167,12 +3203,14 @@ function Invoke-M01Temp {
 }
 
 # ---------- M02: 回收站清空 ----------
-# 实际枚举/删除逻辑独立成函数，便于在测试中 mock 整段并验证失败路径
+# 实际枚举/删除逻辑独立成函数，便于在测试中 mock 整段并验证失败路径。
+# -Shell 仅用于测试注入假的 Shell.Application（默认 $null → 真实 COM 对象）。
 function Clear-WipeRecycleBin {
-    $shell = $null
+    param($Shell = $null)
+    $shell = $Shell
     try {
         # 当前用户回收站（Shell 命名空间只暴露当前用户的项）
-        $shell = New-Object -ComObject Shell.Application
+        if (-not $shell) { $shell = New-Object -ComObject Shell.Application }
         $recycleBins = $shell.Namespace($script:RecycleBinNamespace)
         if ($recycleBins) {
             $items = @($recycleBins.Items())
@@ -3223,9 +3261,10 @@ function Clear-WipeRecycleBin {
 }
 
 function Invoke-M02RecycleBin {
+    param($Shell = $null)
     Write-Log "[M02] 清空回收站..." "Step"
     try {
-        Clear-WipeRecycleBin | Out-Null
+        Clear-WipeRecycleBin -Shell $Shell | Out-Null
         if ($script:TestMode) {
             Write-Log "  回收站扫描完成（测试模式未实际删除）"
         } else {

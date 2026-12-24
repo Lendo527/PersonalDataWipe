@@ -7,10 +7,29 @@ PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 CI 的 .github/scripts/verify-release.ps1 会校验这 4 项一致（有 tag 时一并校验 tag 名）；
 tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README，不再硬编码版本号。
 
-版本号: 2.5.0
+版本号: 2.5.1
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.5.1 - 第 3 轮修复 C（测试真实性与 CI smoke）:
+     - Golden 测试移除全局 `Mock Test-Path { $false }`：按 WipePlanCatalog 为 21 个
+       模块逐个播种“真实存在”的假文件系统 / 假注册表，只对命中目标返回存在；
+       断言目录静态目标被发现并交给删除原语，mock 原语不再自增统计
+     - 新增行为测试：Remove-PathWildcard 有匹配/无匹配/枚举失败/非法模式、
+       删除重试（第二次成功 / 超过 3 次）、Invoke-NativeCommand 退出码/异常/
+       LASTEXITCODE 复位/超时、服务停止失败与恢复、Appx 清单失败与测试模式
+     - Invoke-NativeCommand 新增可选 -TimeoutSeconds（默认 0 不限制，超时返回 -2）；
+       Clear-WipeRecycleBin / Invoke-M02RecycleBin 新增可选 -Shell 供测试注入
+     - 计划目录双向 AST 断言：覆盖 @(...) | ForEach { $_ }、Join-Path、通配符、
+       Remove-RegistryKey / Remove-ItemProperty；dynamic 条目显式登记 + 锚点，
+       静态条目 100% 对齐，提取核对 300+ 条
+     - CI：Pester 按 5.1/7 分别缓存，失败回退安装且不允许假绿；新增 windows-latest
+       -DryRun smoke（sentinel 文件/注册表、无 transcript、报告生成、退出码 0；
+       -Modules "" → 4），并作为 Release 前置依赖
+     - 不改变删除集合、删除顺序、退出码契约与 DryRun 报告结构
+
 ------------------------------------------------------------------------
 
 2.5.0 - 第 3 轮修复 B（预览性能与输出口径）:

@@ -463,7 +463,7 @@ Describe '确认页计划枚举：安全契约（只读 / 失败不中断）' {
     }
 }
 
-Describe '计划目录与实际删除目标一致性' {
+Describe '计划目录与实际删除目标双向一致性（AST）' {
     BeforeAll {
         $script:Catalog = $script:WipePlanCatalog
         $script:ModuleFunctions = @{
@@ -474,6 +474,24 @@ Describe '计划目录与实际删除目标一致性' {
             'M13' = 'Invoke-M13PasswordMgr'; 'M14' = 'Invoke-M14DbTools'; 'M15' = 'Invoke-M15Remote'
             'M16' = 'Invoke-M16GameCreative'; 'M17' = 'Invoke-M17NetworkTunnel'; 'M18' = 'Invoke-M18VCS'
             'M19' = 'Invoke-M19DevTools'; 'M20' = 'Invoke-M20MicrosoftUltimate'; 'M21' = 'Invoke-M21WSL'
+        }
+
+        # dynamic 计划条目必须显式登记（= 标注 Dynamic）并在模块源码中有存在性锚点
+        $script:DynamicAnchors = @{
+            '%SystemDrive%\$Recycle.Bin'                              = 'Clear-WipeRecycleBin'
+            'HKCU:\Software\Microsoft\SQL Server Management Studio\*\*' = 'Server\|Connection'
+            '<SteamPath>\config'                                      = 'SteamPath'
+            '<SteamPath>\steamapps\loginusers.vdf'                    = 'SteamPath'
+            '<SteamPath>\ssfn*'                                       = 'SteamPath'
+            '%APPDATA%\JetBrains\*\options\*.xml'                     = 'options'
+            '%APPDATA%\Microsoft\Protect\{SID}'                       = 'CurrentUserSid'
+            'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'           = 'Registry::HKEY_USERS'
+        }
+
+        # 模块里由变量派生、无法静态还原成固定路径的写法：显式白名单，避免“静默跳过”
+        $script:ModuleTokenExemptions = @{
+            'M02' = @('{join:$recycle.bin}')
+            'M20' = @('{join:software\microsoft\identitycrl}')
         }
 
         # 统一口径：%VAR% 与 $env:VAR / ${env:VAR} 都折叠为 {VAR}，大小写与斜杠归一
@@ -488,71 +506,312 @@ Describe '计划目录与实际删除目标一致性' {
             return $value.ToLowerInvariant()
         }
 
+        # 目录里的 <SteamPath>\x 视为 Join-Path 形式：{join:x}
+        function ConvertTo-CatalogToken {
+            param([string]$Path)
+            if ([string]::IsNullOrEmpty($Path)) { return '' }
+            if ($Path -match '^<[^>]+>\\?(.*)$') {
+                return '{join:' + (ConvertTo-PlanComparable $Matches[1]) + '}'
+            }
+            return ConvertTo-PlanComparable $Path
+        }
+
+        function Get-ScriptAst {
+            if (-not $script:CachedAst) {
+                $tokens = $null
+                $errors = $null
+                $script:CachedAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$errors)
+            }
+            return $script:CachedAst
+        }
+
         function Get-PlanModuleFunction {
             param([string]$FunctionName)
-            $tokens = $null
-            $errors = $null
-            $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$errors)
+            $ast = Get-ScriptAst
             return ($ast.FindAll({ param($node)
                 $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
             }, $true) | Select-Object -First 1)
         }
+
+        # 从模块 AST 提取删除目标：覆盖数组字面量 + $_ 模板、Join-Path、通配符、注册表值
+        function Get-ModuleDeletionTargets {
+            param([string]$FunctionName)
+            $function = Get-PlanModuleFunction -FunctionName $FunctionName
+            $function | Should -Not -BeNullOrEmpty
+            $commands = @($function.Body.FindAll({ param($node)
+                $node -is [System.Management.Automation.Language.CommandAst]
+            }, $true))
+
+            # 数组字面量驱动的 ForEach-Object 循环：@("a","b") | ForEach-Object { Remove-PathSafe -Path $_ }
+            $loops = New-Object System.Collections.Generic.List[object]
+            $pipelines = @($function.Body.FindAll({ param($node)
+                $node -is [System.Management.Automation.Language.PipelineAst]
+            }, $true))
+            foreach ($pipeline in $pipelines) {
+                $elements = @($pipeline.PipelineElements)
+                if ($elements.Count -lt 2) { continue }
+                $first = $elements[0]
+                if ($first -isnot [System.Management.Automation.Language.CommandExpressionAst]) { continue }
+                $array = $first.Expression
+                # @(...) 是 ArrayExpressionAst，而 1,2,3 是 ArrayLiteralAst，两者都要支持
+                $arrayElements = @()
+                if ($array -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+                    $arrayElements = @($array.Elements)
+                } elseif ($array -is [System.Management.Automation.Language.ArrayExpressionAst]) {
+                    foreach ($statement in @($array.SubExpression.Statements)) {
+                        if ($statement -isnot [System.Management.Automation.Language.PipelineAst]) { continue }
+                        foreach ($elementInArray in @($statement.PipelineElements)) {
+                            if ($elementInArray -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                                $elementInArray.Expression -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+                                $arrayElements += @($elementInArray.Expression.Elements)
+                            }
+                        }
+                    }
+                }
+                if ($arrayElements.Count -eq 0) { continue }
+                $values = @()
+                foreach ($elementAst in @($arrayElements)) {
+                    if ($elementAst -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                        $elementAst -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                        $values += [string]$elementAst.Value
+                    }
+                }
+                if ($values.Count -eq 0) { continue }
+                $loops.Add([pscustomobject]@{
+                    Start  = $pipeline.Extent.StartOffset
+                    End    = $pipeline.Extent.EndOffset
+                    Values = $values
+                })
+            }
+
+            $results = New-Object System.Collections.Generic.List[object]
+            foreach ($command in $commands) {
+                $commandName = $command.GetCommandName()
+                if ($commandName -notin @('Remove-PathSafe', 'Remove-RegistryKey', 'Remove-PathWildcard', 'Remove-ItemProperty')) { continue }
+                $isItemProperty = ($commandName -eq 'Remove-ItemProperty')
+                $currentParameter = ''
+                $pathText = $null
+                $valueName = $null
+                foreach ($element in @($command.CommandElements)) {
+                    if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                        $currentParameter = $element.ParameterName
+                        continue
+                    }
+                    if (-not $currentParameter) { continue }
+                    $isTargetParameter = switch ($commandName) {
+                        'Remove-PathWildcard' { $currentParameter -eq 'Pattern' }
+                        'Remove-ItemProperty' { $currentParameter -in @('Path', 'Name') }
+                        default { $currentParameter -eq 'Path' }
+                    }
+                    if (-not $isTargetParameter) { continue }
+
+                    $text = $null
+                    if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                        $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                        $text = [string]$element.Value
+                    } elseif ($element -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                        # @(...) | ForEach-Object { Remove-PathSafe -Path $_ }：$_ 是变量而不是字符串
+                        if ($element.VariablePath.UserPath -eq '_') { $text = '$_' }
+                    } elseif ($element -is [System.Management.Automation.Language.ParenExpressionAst]) {
+                        $inner = @($element.Pipeline.PipelineElements) | Select-Object -First 1
+                        if ($inner -is [System.Management.Automation.Language.CommandAst] -and $inner.GetCommandName() -eq 'Join-Path') {
+                            $literalArgs = @($inner.CommandElements | Select-Object -Skip 1 |
+                                Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] })
+                            if ($literalArgs.Count -gt 0) {
+                                $leaf = [string]$literalArgs[-1].Value
+                                $text = '{join:' + (ConvertTo-PlanComparable $leaf) + '}'
+                            }
+                        }
+                    }
+                    if ($null -eq $text) { continue }
+
+                    # $_ 模板：用所属数组字面量的元素展开（覆盖 @(...) | ForEach { Remove-* $_ } 风格）
+                    $texts = @()
+                    if ($text.Contains('$_')) {
+                        $owner = @($loops | Where-Object {
+                                $command.Extent.StartOffset -ge $_.Start -and $command.Extent.EndOffset -le $_.End
+                            } | Sort-Object { $_.End - $_.Start } | Select-Object -First 1)
+                        if ($owner.Count -eq 0) { continue }
+                        foreach ($value in $owner[0].Values) { $texts += $text.Replace('$_', $value) }
+                    } else {
+                        $texts = @($text)
+                    }
+
+                    foreach ($expandedText in $texts) {
+                        if ($isItemProperty) {
+                            if ($currentParameter -eq 'Path') { $pathText = $expandedText }
+                            elseif ($currentParameter -eq 'Name') { $valueName = $expandedText }
+                            continue
+                        }
+                        $kind = switch ($commandName) {
+                            'Remove-PathWildcard' { 'wildcard' }
+                            'Remove-RegistryKey' { 'registry' }
+                            default { 'path' }
+                        }
+                        $results.Add([pscustomobject]@{ Kind = $kind; Text = $expandedText; Raw = $expandedText })
+                    }
+                }
+                if ($isItemProperty -and $pathText -and $valueName) {
+                    # 注册表值：Token = <键路径>|<值名>
+                    $results.Add([pscustomobject]@{ Kind = 'registryValue'; Text = ($pathText + '|' + $valueName); Raw = $pathText })
+                }
+            }
+            return $results
+        }
+
+        # 提取后的“具体目标”token（去掉仍含变量的动态派生项）
+        function Get-ConcreteTargetTokens {
+            param([string]$FunctionName)
+            $tokens = New-Object System.Collections.Generic.List[string]
+            $registryValueTokens = New-Object System.Collections.Generic.List[string]
+            foreach ($target in @(Get-ModuleDeletionTargets -FunctionName $FunctionName)) {
+                $comparable = ConvertTo-PlanComparable $target.Text
+                if ($comparable -match '\$') { continue }
+                if ($target.Kind -eq 'registryValue') {
+                    $registryValueTokens.Add($comparable)
+                } else {
+                    $tokens.Add($comparable)
+                }
+            }
+            return [pscustomobject]@{
+                Targets       = [object[]]$tokens
+                RegistryValue = [object[]]$registryValueTokens
+            }
+        }
+
+        $script:ModuleText = @{}
+        foreach ($id in $script:ModuleFunctions.Keys) {
+            $fn = Get-PlanModuleFunction -FunctionName $script:ModuleFunctions[$id]
+            $script:ModuleText[$id] = ConvertTo-PlanComparable $fn.Body.Extent.Text
+        }
+        # 提取一次，所有用例复用（避免 350+ 次重复 AST 遍历）
+        $script:Extracted = @{}
+        foreach ($id in $script:ModuleFunctions.Keys) {
+            $script:Extracted[$id] = Get-ConcreteTargetTokens -FunctionName $script:ModuleFunctions[$id]
+        }
     }
 
-    It '每个模块都有计划条目，且总条目数覆盖全部删除调用点' {
+    It '每个模块都有计划条目，且静态条目总数 ≥ 300' {
         foreach ($id in $script:ModuleFunctions.Keys) {
             $script:Catalog.Contains($id) | Should -BeTrue -Because "$id 应出现在计划目录中"
             @($script:Catalog[$id]).Count | Should -BeGreaterThan 0
         }
         $total = 0
         foreach ($id in $script:Catalog.Keys) { $total += @($script:Catalog[$id]).Count }
-        $total | Should -BeGreaterThan 140
+        $total | Should -BeGreaterThan 300
     }
 
-    It '目录中的静态目标都能在对应模块源码中找到（防止预览与实现漂移）' {
+    It '目录 → 模块：每个静态条目都能在模块源码中找到（含通配符片段 / children 枚举 / 注册表值）' {
         foreach ($id in $script:ModuleFunctions.Keys) {
-            $function = Get-PlanModuleFunction -FunctionName $script:ModuleFunctions[$id]
-            $function | Should -Not -BeNullOrEmpty
-            $body = ConvertTo-PlanComparable -Text $function.Body.Extent.Text
+            $text = $script:ModuleText[$id]
             foreach ($entry in @($script:Catalog[$id])) {
                 $kind = if ($entry.Kind) { [string]$entry.Kind } else { 'path' }
-                # 动态 / 命令 / 服务 / 通配符 / 注册表条目由运行时状态或循环变量决定，不做字面量比对
-                if ($kind -in @('dynamic', 'command', 'service', 'wildcard', 'wsl', 'registry')) { continue }
-                $needle = ConvertTo-PlanComparable -Text ([string]$entry.Path)
-                $body.Contains($needle) | Should -BeTrue -Because "$id 的目录条目 $($entry.Path) 应存在于 $($script:ModuleFunctions[$id])"
-            }
-        }
-    }
-
-    It '模块内直接以字面量传给 Remove-PathSafe / Remove-RegistryKey 的目标都在目录中' {
-        foreach ($id in $script:ModuleFunctions.Keys) {
-            $function = Get-PlanModuleFunction -FunctionName $script:ModuleFunctions[$id]
-            $catalogPaths = @()
-            foreach ($entry in @($script:Catalog[$id])) {
-                if ($entry.Path) { $catalogPaths += (ConvertTo-PlanComparable -Text ([string]$entry.Path)) }
-            }
-            $commands = $function.Body.FindAll({ param($node)
-                $node -is [System.Management.Automation.Language.CommandAst] -and
-                $node.GetCommandName() -in @('Remove-PathSafe', 'Remove-PathWildcard', 'Remove-RegistryKey')
-            }, $true)
-            foreach ($command in $commands) {
-                $elements = @($command.CommandElements)
-                for ($i = 1; $i -lt $elements.Count; $i++) {
-                    $element = $elements[$i]
-                    if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { continue }
-                    if ($element -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
-                        $element -isnot [System.Management.Automation.Language.ExpandableStringExpressionAst]) { break }
-                    $literal = $element.Extent.Text
-                    # 去掉 $env: / ${env:} 后仍含 $ 的说明是变量插值（$_ / $($b.Name)），跳过
-                    $probe = $literal -replace '\$\{env:[^}]+\}', '' -replace '\$env:[A-Za-z0-9_()]+', ''
-                    if ($probe -match '\$') { break }
-                    $needle = ConvertTo-PlanComparable -Text $literal
-                    if ($needle -notmatch '^(\{|[a-z]:\\|hkcu:)') { break }
-                    ($catalogPaths -contains $needle) | Should -BeTrue -Because "$id 的删除字面量 $literal 应出现在计划目录中"
-                    break
+                if ($kind -eq 'dynamic') { continue }
+                if ($kind -in @('command', 'service', 'wsl')) { continue }
+                $token = ConvertTo-CatalogToken ([string]$entry.Path)
+                switch ($kind) {
+                    'children' {
+                        $text.Contains($token) | Should -BeTrue -Because "$id 的 children 条目 $($entry.Path) 应出现在模块中"
+                        ($text -match 'get-wipemodulechilditem|get-childitem') |
+                            Should -BeTrue -Because "$id 的 children 条目 $($entry.Path) 必须有目录枚举"
+                    }
+                    'wildcard' {
+                        $parts = @($token -split '\*' | Where-Object { $_.Length -gt 0 })
+                        foreach ($part in $parts) {
+                            $text.Contains($part) | Should -BeTrue -Because "$id 的通配符条目 $($entry.Path) 片段 $part 应出现在模块中"
+                        }
+                    }
+                    'registryValue' {
+                        $valueToken = $token + '|' + ([string]$entry.ValueName).ToLowerInvariant()
+                        $targets = $script:Extracted[$id]
+                        $hit = ($targets.RegistryValue -contains $valueToken)
+                        if (-not $hit) {
+                            # 键路径由变量承载时（如 $ieMainPath），退化为“路径片段 + 值名 + Remove-ItemProperty”存在性断言
+                            $hit = $text.Contains($token) -and
+                                $text.Contains(([string]$entry.ValueName).ToLowerInvariant()) -and
+                                ($text -match 'remove-itemproperty')
+                        }
+                        $hit | Should -BeTrue -Because "$id 的注册表值 $($entry.Path)::$($entry.ValueName) 应被删除"
+                    }
+                    'registry' {
+                        $targets = $script:Extracted[$id]
+                        $hit = ($targets.Targets -contains $token)
+                        if (-not $hit) {
+                            # 键路径先赋给变量的写法（如 $hkuDefaultRegPath）：字面量仍须出现在模块中
+                            $hit = $text.Contains($token) -and ($text -match 'remove-registrykey')
+                        }
+                        $hit | Should -BeTrue -Because "$id 的注册表条目 $($entry.Path) 应交给 Remove-RegistryKey"
+                    }
+                    default {
+                        $targets = $script:Extracted[$id]
+                        $hit = ($targets.Targets -contains $token)
+                        if (-not $hit) {
+                            # 路径先赋给变量的写法（如 $ngcPath）：字面量仍须出现在模块中并交给 Remove-PathSafe
+                            $hit = $text.Contains($token) -and ($text -match 'remove-pathsafe')
+                        }
+                        $hit | Should -BeTrue -Because "$id 的目录条目 $($entry.Path) 应作为删除目标出现在模块中"
+                    }
                 }
             }
         }
+    }
+
+    It '模块 → 目录：模块里每个具体删除目标都在目录中（数组 $_ / Join-Path / 注册表）' {
+        $totalConcrete = 0
+        foreach ($id in $script:ModuleFunctions.Keys) {
+            $catalogTokens = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in @($script:Catalog[$id])) {
+                $kind = if ($entry.Kind) { [string]$entry.Kind } else { 'path' }
+                if ($kind -in @('command', 'service', 'wsl')) { continue }
+                if ($entry.Path) { [void]$catalogTokens.Add((ConvertTo-CatalogToken ([string]$entry.Path))) }
+            }
+            $extracted = $script:Extracted[$id]
+            $exemptions = @()
+            if ($script:ModuleTokenExemptions.ContainsKey($id)) { $exemptions = @($script:ModuleTokenExemptions[$id]) }
+            foreach ($token in @($extracted.Targets)) {
+                $totalConcrete++
+                if ($exemptions -contains $token) { continue }
+                ($catalogTokens -contains $token) |
+                    Should -BeTrue -Because "$id 的删除目标 $token 必须在计划目录中（否则确认页会漏报）"
+            }
+            foreach ($token in @($extracted.RegistryValue)) {
+                $totalConcrete++
+                if ($exemptions -contains $token) { continue }
+                ($catalogTokens -contains $token) |
+                    Should -BeTrue -Because "$id 的注册表值 $token 必须在计划目录中"
+            }
+        }
+        $totalConcrete | Should -BeGreaterThan 250 -Because "数组 `$_ / Join-Path / 通配符 / 注册表值都要被提取（实际提取 $totalConcrete 条）"
+    }
+
+    It 'dynamic 条目必须显式标注并具备模块存在性锚点' {
+        $dynamicCount = 0
+        foreach ($id in $script:Catalog.Keys) {
+            foreach ($entry in @($script:Catalog[$id])) {
+                $kind = if ($entry.Kind) { [string]$entry.Kind } else { 'path' }
+                if ($kind -ne 'dynamic') { continue }
+                $dynamicCount++
+                $rawPath = [string]$entry.Path
+                $script:DynamicAnchors.ContainsKey($rawPath) |
+                    Should -BeTrue -Because "动态条目 $id/$rawPath 必须在测试中显式登记（Dynamic）"
+                if ($script:DynamicAnchors.ContainsKey($rawPath)) {
+                    $script:ModuleText[$id] | Should -Match $script:DynamicAnchors[$rawPath] -Because "动态条目 $id/$rawPath 应有存在性锚点"
+                }
+            }
+        }
+        $dynamicCount | Should -Be 8
+    }
+
+    It 'M16 Steam 的 Join-Path 目标与目录完全一致（config / loginusers.vdf / ssfn*）' {
+        $extracted = $script:Extracted['M16']
+        $steamTokens = @($extracted.Targets | Where-Object { $_ -like '{join:*}' })
+        ($steamTokens -contains '{join:config}') | Should -BeTrue
+        ($steamTokens -contains '{join:steamapps\loginusers.vdf}') | Should -BeTrue
+        ($steamTokens -contains '{join:ssfn*}') | Should -BeTrue
+        $catalogTokens = @($script:Catalog['M16'] | Where-Object { $_.Resolve -eq 'steampath' } | ForEach-Object {
+                ConvertTo-CatalogToken ([string]$_.Path)
+            })
+        ($catalogTokens -join ',') | Should -Be ((@('{join:config}', '{join:steamapps\loginusers.vdf}', '{join:ssfn*}')) -join ',')
     }
 }
 

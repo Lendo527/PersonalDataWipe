@@ -1096,6 +1096,40 @@ Describe 'Appx 清单保存与重注册' {
         $result.Message | Should -Match 'register boom'
     }
 
+    It '删除后原安装目录与暂存清单都消失：register-failed 且不尝试 Add-AppxPackage' {
+        $install = Join-Path $TestDrive ('appx-nomanifest-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $stage = Join-Path $TestDrive ('appx-stage4-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        # 移除包时连同安装目录与删除前保存的清单副本一起消失
+        Mock Remove-AppxPackage {
+            Remove-Item -LiteralPath $install -Recurse -Force
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+        Mock Add-AppxPackage { }
+        Mock Get-AppxPackage { }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $stage
+        $result.Status | Should -Be 'register-failed'
+        $result.Message | Should -Match '找不到可用的 AppxManifest.xml'
+        Should -Invoke Add-AppxPackage -Times 0 -Exactly
+    }
+
+    It '测试模式只返回 planned，不复制清单、不移除包' {
+        $install = Join-Path $TestDrive ('appx-plan-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        Mock Remove-AppxPackage { throw '测试模式不应移除包' }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $TestDrive -TestMode
+        $result.Status | Should -Be 'planned'
+        $result.Message | Should -Match 'AppxManifest\.xml$'
+        Should -Invoke Remove-AppxPackage -Times 0 -Exactly
+    }
+
     It '移除失败不尝试重注册' {
         $install = Join-Path $TestDrive ('appx-removal-{0}' -f [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $install -Force | Out-Null
