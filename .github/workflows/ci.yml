@@ -77,29 +77,29 @@ jobs:
           path: ~/${{ matrix.module_dir }}
           key: pester-${{ runner.os }}-${{ matrix.shell }}-5.9.2
 
-      - name: 确保 Pester 5 可用（缓存未命中时回退安装）
+      - name: 确保 Pester 5.9.2 可用（优先复用缓存）
         run: |
+          # 固定版本：缓存键与安装版本一致，命中时完全不联网；runner 预装的旧 5.x 不算命中
+          $required = [version]'5.9.2'
           $pester = Get-Module -ListAvailable Pester |
-            Where-Object { $_.Version.Major -eq 5 } |
-            Sort-Object Version -Descending |
+            Where-Object { $_.Version -eq $required } |
             Select-Object -First 1
           if ($pester) {
-            Write-Host "Pester $($pester.Version) available (cache hit or preinstalled): $($pester.ModuleBase)"
+            Write-Host "Pester $required available (cache hit): $($pester.ModuleBase)"
             return
           }
-          Write-Host "Cache miss; installing Pester 5.9.2 from PSGallery"
+          Write-Host "Cache miss; installing Pester $required from PSGallery"
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
             Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null
           }
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
-          Install-Module Pester -RequiredVersion 5.9.2 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber -ErrorAction Stop
+          Install-Module Pester -RequiredVersion $required -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber -ErrorAction Stop
           $installed = Get-Module -ListAvailable Pester |
-            Where-Object { $_.Version.Major -eq 5 } |
-            Sort-Object Version -Descending |
+            Where-Object { $_.Version -eq $required } |
             Select-Object -First 1
-          if (-not $installed) { throw "Pester 5 installation failed; refusing to run without tests" }
-          Write-Host "Pester $($installed.Version) installed"
+          if (-not $installed) { throw "Pester $required installation failed; refusing to run without tests" }
+          Write-Host "Pester $required installed to $($installed.ModuleBase)"
 
       - name: 运行 Pester（只读，不执行任何清理）
         run: |
