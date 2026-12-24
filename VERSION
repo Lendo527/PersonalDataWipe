@@ -30,7 +30,7 @@ tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README�
      - 可选步骤（cipher / vssadmin）以 OPT 行进入模块汇总表，不再从表里消失
      - 删除死代码 Get-WipePlanStatusMarker
      - README：修正 -PreviewLimit 与「完整预览」的矛盾表述、示例数字与 VERSION 说明
-     - Pester：新增 9 项（提前停止、-FullPreview 完整枚举、汇总模式不展开、计划只生成一次、
+     - Pester：新增 8 项（提前停止、-FullPreview 完整枚举、汇总模式不展开、计划只生成一次、
        List 顺序/统计、分项求和、单次遍历），并更新受影响的既有用例
 
 ------------------------------------------------------------------------
