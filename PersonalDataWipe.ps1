@@ -719,6 +719,9 @@ function Export-WipeDryRunReport {
         GeneratedAt = (Get-Date).ToString('o')
         Mode        = (Get-WipeRunModeText)
         Scope       = $scope
+        # 枚举口径：非 -FullPreview 时目标来自「提前停止」的只读枚举，Total 是下限
+        PreviewLimit = [int]$script:PreviewLimit
+        FullPreview  = [bool]$script:FullPreview
         Summary     = $summary
         Truncated   = ($omitted -gt 0)
         Omitted     = $omitted
@@ -748,6 +751,9 @@ function Export-WipeDryRunReport {
         [void]$lines.Add('')
         [void]$lines.Add(('汇总: 总目标 {0} | would-delete {1} | skipped {2} | requires-admin {3} | scope-excluded {4}' -f `
             $summary.Total, $summary.WouldDelete, $summary.Skipped, $summary.RequiresAdmin, $summary.ScopeExcluded))
+        if (-not $script:FullPreview) {
+            [void]$lines.Add(('枚举口径: -PreviewLimit {0}（提前停止；大目录可能仍有「其余未枚举」项，-FullPreview 才完整递归）' -f $script:PreviewLimit))
+        }
         if ($omitted -gt 0) {
             [void]$lines.Add(('⚠️ 已截断：仅写出前 {0} 条，另有 {1} 条未写入（-MaxReportTargets 可调整；汇总按全量统计）' -f $MaxTargets, $omitted))
         }

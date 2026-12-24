@@ -234,6 +234,7 @@ M20      1           0       0             1             0
 - **默认脱敏**：报告与控制台使用与日志一致的脱敏口径（用户名 `/` SID `/` 用户目录 `/` 机器名 → `<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），可直接归档或附到 Issue 前先自查
 - `-FullReport`：确需原始路径时显式开启，报告**首行**会提示“含原始个人数据（用户名/计算机名/绝对路径），请勿外发”
 - `-MaxReportTargets`：逐目标明细上限，默认 `5000`；超出部分仍计入汇总，报告写入 `Truncated: true`、`Omitted: N`，不会让用户误以为“只有 5000 个目标”
+- **枚举口径（v2.5.0）**：报告与控制台同源，目标来自复用确认页的只读枚举；非 `-FullPreview` 时报告会写入 `PreviewLimit` / `FullPreview`，并在文本报告里注明「大目录可能仍有其余未枚举项」，`Summary.Total` 是下限而非精确值
 - 报告格式：`-ReportPath .\wipe-plan.json` → JSON（`Warning` 为第一个键）；其他扩展名 → 文本（首行为隐私提示）
 
 ```powershell
