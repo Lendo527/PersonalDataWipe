@@ -6,10 +6,30 @@ $script:Version 常量；本文件记录版本历史与变更追溯。
 每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
 tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
 
-版本号: 2.3.0
+版本号: 2.4.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.4.0 - 第 3 轮修复 A（穿透 / 漏报 / fail-closed / 错误可见 / HKU .DEFAULT）:
+     - 祖先 junction 穿透：删除前逐级检查目标祖先目录，任一祖先是 junction /
+       符号链接即拒绝删除（[REJECT] + 计入 Failed），确认页同步标记 [ERROR]；
+       避免目标本身不是链接、但父目录是链接时递归删除穿透到链接目标
+     - 确认页漏报：M20.4 Appx 按实际包逐项列出（-AllUsers 时标记 [SCOPE]）；
+       M20.5 展开 HKU 已加载 SID 与 IE Main\Identity 注册表值；M16 补报
+       Steam config / steamapps\loginusers.vdf / ssfn* 通配符
+     - Appx fail-closed：删除前必须成功保存非空 AppxManifest.xml 副本；
+       暂存目录不可用或保存失败时跳过删除并计入 Failed，不再依赖安装目录清单
+     - 截断 / 错误可见：目录 / 通配符 / Appx / HKU 枚举失败显式标记 [ERROR]；
+       预览截断区中的 [ERROR] / [ADMIN] 强制显示，并给出失败/作用域外/未检查项统计；
+       实际删除的通配符枚举失败不再伪装成「无匹配」
+     - HKU .DEFAULT：默认仍排除（需 -AllUsers）；新增存在性检查与提权检查，
+       reg 退出码 0/1/其他分别记录 Deleted / Skipped / Failed，不再静默
+     - Pester：新增 11 项用例（祖先 junction、Appx 暂存失败、确认页补报、
+       截断区错误可见、HKU .DEFAULT 状态）
+     - 版本号同步：脚本 banner / README / VERSION
+
 ------------------------------------------------------------------------
 
 2.3.0 - 确认页逐项列出删除内容（C 批）:

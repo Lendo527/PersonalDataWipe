@@ -36,10 +36,10 @@ BeforeAll {
 
     . $script:ScriptPath
 
-    # 非 Windows 环境缺少服务相关 cmdlet；提供占位函数，保证 Pester 的 Mock 可拦截
-    foreach ($stubName in @('Get-Service', 'Stop-Service', 'Start-Service')) {
+    # 非 Windows 环境缺少服务 / Appx 相关 cmdlet；提供占位函数，保证 Pester 的 Mock 可拦截
+    foreach ($stubName in @('Get-Service', 'Stop-Service', 'Start-Service', 'Get-AppxPackage', 'Get-ItemProperty')) {
         if (-not (Get-Command -Name $stubName -ErrorAction SilentlyContinue)) {
-            $body = 'param([string]$Name, [switch]$Force, [switch]$PassThru)'
+            $body = 'param([string]$Name, [string]$Path, [string]$LiteralPath, [switch]$Force, [switch]$PassThru)'
             Set-Item -Path "function:$stubName" -Value ([scriptblock]::Create($body))
         }
     }
@@ -531,6 +531,133 @@ Describe '计划目录与实际删除目标一致性' {
                 }
             }
         }
+    }
+}
+
+Describe '确认页补报与截断/错误可见（v2.4.0）' {
+    BeforeEach {
+        Reset-PlanState
+        Mock Test-Path {
+            param($LiteralPath)
+            return $script:FakeItems.ContainsKey([string]$LiteralPath)
+        } -ParameterFilter { $LiteralPath }
+        Mock Get-Item {
+            param($LiteralPath)
+            $key = [string]$LiteralPath
+            if (-not $script:FakeItems.ContainsKey($key)) { throw "Cannot find path '$key' because it does not exist." }
+            return $script:FakeItems[$key]
+        } -ParameterFilter { $LiteralPath }
+        Mock Get-ChildItem {
+            param($LiteralPath)
+            $key = [string]$LiteralPath
+            if ($script:FakeChildren.ContainsKey($key)) {
+                return @($script:FakeChildren[$key] | ForEach-Object { if ($_ -is [string]) { $script:FakeItems[$_] } else { $_ } })
+            }
+            return @()
+        } -ParameterFilter { $LiteralPath }
+    }
+
+    It 'M20.4 按实际 Appx 包逐项列出，不再只有一行占位' {
+        Mock Get-AppxPackage {
+            @(
+                [pscustomobject]@{ Name = 'Microsoft.WindowsStore' }
+                [pscustomobject]@{ Name = 'Contoso.Sample' }
+                [pscustomobject]@{ Name = 'Microsoft.MicrosoftEdge.Stable' }
+            )
+        }
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M20') -PreviewLimit 200
+        $appx = @($plan.Items | Where-Object { $_.Action -eq 'ResetAppx' })
+        $appx.Count | Should -Be 1
+        $appx[0].Path | Should -Be 'Microsoft.WindowsStore'
+        $appx[0].Status | Should -Be 'would-delete'
+    }
+
+    It '-AllUsers 时 Appx 标记为作用域外（与实际阻止行为一致）' {
+        $script:Options = New-WipeOptions -AllUsers
+        Mock Get-AppxPackage { @([pscustomobject]@{ Name = 'Microsoft.WindowsStore' }) }
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M20') -PreviewLimit 200
+        $appx = @($plan.Items | Where-Object { $_.Action -eq 'ResetAppx' })
+        $appx.Count | Should -Be 1
+        $appx[0].Status | Should -Be 'scope-excluded'
+        $appx[0].Marker | Should -Be '[SCOPE]'
+    }
+
+    It 'M20.5 补报 IE Main\\Identity 注册表值' {
+        $main = 'HKCU:\Software\Microsoft\Internet Explorer\Main'
+        $script:FakeItems[$main] = [pscustomobject]@{ Name = 'Main' }
+        Mock Get-ItemProperty { [pscustomobject]@{ Identity = 1 } } -ParameterFilter { $LiteralPath -eq $main -and $Name -eq 'Identity' }
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M20') -PreviewLimit 200
+        $item = @($plan.Items | Where-Object { $_.Kind -eq 'registryValue' })[0]
+        $item.Action | Should -Be 'DeleteRegistryValue'
+        $item.ValueName | Should -Be 'Identity'
+        $item.Status | Should -Be 'would-delete'
+        $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit 200
+        (($lines -join "`n") -match 'Identity') | Should -BeTrue
+    }
+
+    It 'M20.5 展开当前已加载的其他用户 SID（不再是通配符占位）' {
+        Mock Get-ChildItem {
+            @(
+                [pscustomobject]@{ PSChildName = 'S-1-5-21-1111-2222-3333-1001' }
+                [pscustomobject]@{ PSChildName = 'S-1-5-21-9999-8888-7777-1002' }
+            )
+        } -ParameterFilter { $LiteralPath -eq 'Registry::HKEY_USERS' }
+        $script:IsAdministrator = $true
+        $script:FakeItems['Registry::HKEY_USERS\S-1-5-21-1111-2222-3333-1001\Software\Microsoft\IdentityCRL'] = [pscustomobject]@{ Name = 'IdentityCRL' }
+        $script:FakeItems['Registry::HKEY_USERS\S-1-5-21-9999-8888-7777-1002\Software\Microsoft\IdentityCRL'] = [pscustomobject]@{ Name = 'IdentityCRL' }
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M20') -PreviewLimit 200
+        $hku = @($plan.Items | Where-Object { $_.Path -like 'Registry::HKEY_USERS\S-1-5-21-*' })
+        $hku.Count | Should -Be 2
+        (@($hku | Where-Object { $_.Detail -eq '当前用户' })).Count | Should -Be 1
+        (@($hku | Where-Object { $_.Detail -like '其他用户*' })).Count | Should -Be 1
+    }
+
+    It 'M16 补报 Steam config / loginusers.vdf / ssfn*' {
+        Mock Get-ItemProperty { [pscustomobject]@{ SteamPath = 'C:\Games\Steam' } } -ParameterFilter { $Path -eq 'HKCU:\Software\Valve\Steam' }
+        Mock Get-Item { @([pscustomobject]@{ FullName = 'C:\Games\Steam\ssfn123' }) } -ParameterFilter { $Path -eq 'C:\Games\Steam\ssfn*' }
+        $config = 'C:\Games\Steam\config'
+        $login = 'C:\Games\Steam\steamapps\loginusers.vdf'
+        Add-FakePlanItem -Path $config -Kind Directory -Children @()
+        Add-FakePlanItem -Path $login -Kind File -Size 100
+
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M16') -PreviewLimit 200
+        $paths = @($plan.Items | ForEach-Object { $_.Path })
+        ($paths -contains $config) | Should -BeTrue
+        ($paths -contains $login) | Should -BeTrue
+        ($paths -contains 'C:\Games\Steam\ssfn123') | Should -BeTrue
+    }
+
+    It '截断区中的 [ERROR] 仍强制显示，并给出未检查项说明' {
+        $items = @()
+        foreach ($i in 1..8) {
+            $isError = ($i -eq 8)
+            $items += [pscustomobject]@{
+                Module = 'MX'; Stage = 's'; Path = ("C:\x\{0}" -f $i); Action = 'DeletePath'; Kind = 'path'
+                Type = '文件'; Status = $(if ($isError) { 'error' } else { 'would-delete' })
+                Marker = $(if ($isError) { '[ERROR]' } else { '[PLAN]' })
+                Detail = $(if ($isError) { 'boom' } else { '' })
+                SizeBytes = $null; EntryCount = $null; Children = @(); OmittedChildren = 0; ValueName = ''
+            }
+        }
+        $counts = Get-WipePlanSummary -Items $items
+        $module = [pscustomobject]@{ Id = 'MX'; Name = 'X'; Total = 8; Omitted = 0; Items = $items; Counts = $counts }
+        $plan = [pscustomobject]@{ Modules = @($module); Items = $items; Total = 8; Counts = $counts }
+
+        $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit 3
+        $text = ($lines -join "`n")
+        $text | Should -Match '\[ERROR\]'
+        $text | Should -Match '强制显示'
+        $text | Should -Match '失败 1'
+    }
+
+    It '目录枚举被拒绝时标记 [ERROR]，不再伪装成空目录' {
+        $ssh = 'C:\Users\tester\.ssh'
+        Add-FakePlanItem -Path $ssh -Kind Directory -Children @()
+        Mock Get-ChildItem { throw '拒绝访问（模拟枚举失败）' } -ParameterFilter { $LiteralPath -eq $ssh }
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 50
+        $item = @($plan.Items | Where-Object { $_.Path -eq $ssh })[0]
+        $item.Status | Should -Be 'error'
+        $item.Marker | Should -Be '[ERROR]'
     }
 }
 

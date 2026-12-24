@@ -5,8 +5,8 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.3.0
-- **发布日期**: 2026-12-23
+- **版本**: v2.4.0
+- **发布日期**: 2026-12-24
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
 
@@ -27,6 +27,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.4.0 修复摘要](#240-修复摘要)
 - [2.3.0 修复摘要](#230-修复摘要)
 - [2.2.0 修复摘要](#220-修复摘要)
 - [2.1.1 修复摘要](#211-修复摘要)
@@ -180,6 +181,9 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 
 - **M07 / M15 / M19 展开顶层内容**：浏览器 `User Data`、`~/.ssh`、开发工具整目录目标都会逐项列出文件名/子目录名、类型与大小（子目录给出条目数），不再只显示一个目录名。这**只是显示**，删除仍是原来的整目录粒度。
 - **链接不跟随**：链接（junction / 符号链接）只显示链接本身并标记 `[LINK]`，不会枚举或显示链接目标中的文件。
+- **动态目标补报（v2.4.0）**：M20.4 Appx 按实际包逐项列出；M20.5 展开已加载的 HKU SID 与 `IE Main\Identity` 注册表值；M16 补报 Steam `config` / `loginusers.vdf` / `ssfn*`。这些枚举全部只读。
+- **祖先链接拒绝（v2.4.0）**：目标的祖先目录若是 junction / 符号链接，实际删除会拒绝并计入失败，确认页标记 `[ERROR]`（避免穿透链接目标）。
+- **截断区错误可见（v2.4.0）**：超出 `-PreviewLimit` 的已检查项若含 `[ERROR]` / `[ADMIN]`，会强制显示；「其余 N 项」行同时给出失败/作用域外/需管理员/未检查条数。
 - **条数控制**：`-PreviewLimit`（默认 `50`）限制每个模块最多打印的条目行数（目标 + 展开的子项）；超出时打印「其余 N 项，使用 -FullPreview 查看」。`-FullPreview` 不限条数。
 - **脱敏边界**：默认控制台路径与日志同一口径（用户名 / SID / 用户目录 / 机器名 → `<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`），可直接截图求助；只有 `-FullPreview` 才显示原始路径，此时请勿外发。
 - **交互差异**：交互式确认默认展开完整预览再询问 Y/N；`-Yes` / `-NonInteractive` / `-TestMode` / `-DryRun` 不询问，只打印按模块汇总（加 `-FullPreview` 可展开）。
@@ -556,7 +560,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - PowerShell 7 的 `Get-AppxPackage` / 注册表 provider 行为与 5.1 略有差异，CI 已在两个版本上分别运行 Pester
 - `cmdkey /list` 与 `wevtutil el` 的输出解析依赖系统语言；解析不到时会告警而不是静默成功
 - 目录 junction / 符号链接：从 v2.1.1 起改为自实现递归删除，**任意层级**遇到 reparse point 都只删除链接本身，不进入链接目标；文件树不再使用 `Remove-Item -Recurse`
-- Appx 重置会先保存 `AppxManifest.xml` 副本再删除，删除后用清单重新注册；若重注册失败会显式报错并计入失败项（退出码 2），需从 Microsoft Store / winget 重新安装该应用
+- 祖先 junction（v2.4.0）：若目标的**父目录链**中存在 junction / 符号链接，删除会穿透到链接目标，因此该目标会被拒绝删除并计入失败；确认页同步标记 `[ERROR]`
+- Appx 重置会先保存 `AppxManifest.xml` 副本再删除；v2.4.0 起为 fail-closed：清单副本保存失败时**不删除**包并计入失败；重注册失败同样显式报错（退出码 2），需从 Microsoft Store / winget 重新安装该应用
 - 默认 Appx 清理名单已排除 `Microsoft.MicrosoftEdge.Stable`（该包通常不允许被移除）
 - `Start-Transcript` 只能做事后脱敏；强制结束进程/断电时头部可能保留原始用户名或机器名（见“日志位置与脱敏”的边界说明）；v2.2.0 起默认不生成 transcript
 - M04 会在真实运行前把当前会话的 PSReadLine 切换为 `SaveNothing`，阻止会话退出时把 `ConsoleHost_history.txt` 写回；但 Windows Terminal / Snip & Sketch 会在关闭窗口时重建 `LocalState`，建议**先关闭所有终端窗口，再单独跑一次 `-Modules M04`**
@@ -564,6 +569,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - NgcSvc 停止前会保存原状态，删除后按原状态恢复；若原本为停止/禁用，不会被重新启动
 - 覆盖缺口（下一批）：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录；`Prefetch` / `Timeline(ActivitiesCache)` / `InputPersonalization` 尚未纳入（`C:\Windows\Prefetch` 受路径守卫限制），见 VERSION 2.2.0 记录
 - v2.3.0 补充：上述整目录目标已在确认页逐项展开（只读显示），删除粒度本身未改变
+
+---
+
+## 2.4.0 修复摘要
+
+v2.4.0（第 3 轮修复 A）针对删除安全边界与确认页真实性做了 5 项修复，**不扩大删除范围**。
+
+1. **祖先 junction 穿透**：删除前逐级检查目标的祖先目录；只要任一祖先是 junction / 符号链接，就拒绝删除该目标（`[REJECT]`，计入失败），确认页对应目标标记 `[ERROR]`。此前只检查目标本身，父目录是链接时递归删除会穿透到链接目标。
+2. **确认页漏报**：M20.4 Appx 改为按实际包逐项列出（`-AllUsers` 下标记 `[SCOPE]`，与实际阻止行为一致）；M20.5 展开当前已加载的 HKU SID，并补报 `HKCU\...\Internet Explorer\Main\Identity` 注册表值；M16 补报 Steam `config`、`steamapps\loginusers.vdf` 与 `ssfn*`。
+3. **Appx fail-closed**：删除前必须成功保存**非空**的 `AppxManifest.xml` 副本；暂存目录不可用或保存失败时，跳过所有 Appx 重置并计入失败，不再退回“仅依赖安装目录清单”的删除路径。
+4. **截断 / 错误可见**：目录、通配符、Appx、HKU 枚举失败统一标记 `[ERROR]`，不再伪装成“空目录 / 无匹配”；预览截断区中的 `[ERROR]` / `[ADMIN]` 强制显示，并统计失败、作用域外与未做存在性检查的条数。
+5. **HKU .DEFAULT**：默认仍不处理（需 `-AllUsers`）；新增存在性检查与提权检查，`reg.exe` 退出码 0 / 1 / 其他分别记录为成功 / 跳过 / 失败，不再静默。
+
+### 升级注意（2.4.0）
+
+- 如果目标目录的**祖先**被重定向为 junction（例如部分 Known Folder Move / 手动链接场景），该目标会被拒绝删除并计入失败；请先确认链接指向，再决定是否手工处理。
+- Appx 重置现在严格 fail-closed：清单副本保存失败时宁可不删，退出码会变为 2（存在失败项）。
+- 确认页会多做少量只读枚举（`Get-AppxPackage`、`HKU` SID、SteamPath），不会删除、写注册表、停服务或杀进程。
 
 ---
 
@@ -653,11 +676,12 @@ v2.1.1 是正确性与安全契约修复版，默认作用域与清理范围没�
 - **行为分支**：进程 kill / 等待超时 / 拒绝退出，服务停止失败与按原状态恢复，事件日志成功/失败/上限，WSL 探测/删除/复检，Appx 重置状态接线
 - `-DryRun` 目标记录、四种状态、默认脱敏、`-FullReport`、`-MaxReportTargets` 截断、JSON/文本报告
 - **确认页计划枚举**：M07/M15/M19 顶层展开（文件大小、子目录条目数）、链接不跟随、`-PreviewLimit` 截断、`-FullPreview` 不限条数与原始路径、默认脱敏、`-Yes` 汇总、DryRun 零副作用、枚举失败不中断、计划目录与模块字面量一致性
+- **确认页补报（v2.4.0）**：Appx 按实际包逐项、HKU SID 展开、IE `Identity` 值、Steam `loginusers.vdf` / `ssfn*`；截断区 `[ERROR]` / `[ADMIN]` 强制显示
 - transcript 默认关闭、`-Transcript` 显式开启、与 `-NoTranscript`/`-DryRun` 的组合规则
 - 日志路径候选、脱敏函数与结构化摘要
 - 退出码与统计口径（Planned / Deleted / Failed / Skipped），以及 `Start-PersonalDataWipe` 的 0 / 2 / 4 收敛与 EOF 取消（3）
-- Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）、清单保存顺序与重注册失败
-- 安全递归删除（含 Windows 临时目录 junction 集成测试；无权限自动 skip）
+- Appx 多用户边界（禁止 `Remove-AppxPackage -AllUsers`）、清单保存顺序与重注册失败、清单保存失败时 fail-closed 不删除
+- 安全递归删除（含 Windows 临时目录 junction 集成测试；无权限自动 skip）、祖先 junction 拒绝删除、`HKU\.DEFAULT` 状态判定
 - `cipher /w` 盘符作用域、`-Modules` 顺序与空值、ISE 守卫、`-LogPath` 归一化、失败统计
 - 入口守卫、`$MyInvocation.InvocationName` 在 `-File` 与 dot-source 下的行为
 - 静态红线（`Remove-Item` / `Stop-Process` 只出现在辅助函数内、无网络调用、文件树不用 `Remove-Item -Recurse`）
@@ -780,10 +804,12 @@ A: 可能可以。本工具是逻辑删除，详见[安全声明](#安全声明�
 | `Export-WipeDryRunReport` | JSON/文本计划报告导出（默认脱敏、`-FullReport`、`-MaxReportTargets` 截断） |
 | `Write-WipeSummaryFile` | 脱敏结构化摘要 |
 | `Invoke-WipeEventLogCleanup` | 事件日志收尾（在所有模块与可选擦除之后执行） |
-| `Remove-PathSafe` | 断言 + 逐层 junction 防护 + 3 次重试删除 |
+| `Remove-PathSafe` | 断言 + 目标/祖先 junction 防护 + 3 次重试删除 |
 | `Remove-TreeSafe` | 安全递归删除（逐层 reparse point，链接只删链接本身） |
+| `Get-WipeAncestorReparsePoint` | 检查祖先目录链是否含 junction / 符号链接（命中即拒绝删除） |
+| `Get-WipeHkuDefaultStatus` | `HKU\.DEFAULT` 计划状态（默认排除 / 需管理员 / 不存在 / 可删） |
 | `Get-WipeSecureEraseDrives` | `cipher /w` 目标盘符（系统盘 + 显式开关） |
-| `Reset-WipeAppxPackage` | 保存清单 → 移除 → 用清单重注册 → 复检 |
+| `Reset-WipeAppxPackage` | 保存清单（fail-closed）→ 移除 → 用清单重注册 → 复检 |
 | `Get-WipeLogPathCandidatesSafe` | 日志候选目录过滤（`%PUBLIC%` 不在清理范围） |
 | `Resolve-WipeLogPathInput` | `-LogPath` 归一化与边界校验 |
 | `Resolve-WipeConfirmation` | 开始前确认判定（含 EOF / 非交互） |

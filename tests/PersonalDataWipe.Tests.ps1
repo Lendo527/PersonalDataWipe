@@ -257,6 +257,31 @@ Describe 'junction / 符号链接处理' {
         Should -Invoke Remove-LinkOnly -Times 1 -Exactly
         Should -Invoke Remove-Item -Times 0 -Exactly
     }
+
+    It '祖先目录是 junction 时拒绝删除，不穿透到链接目标' {
+        Reset-WipeStats
+        $script:TestMode = $false
+        $parent = 'C:\Users\tester\AppData\Local\LinkParent'
+        $target = Join-Path $parent 'Child'
+        Mock Test-Path { $true }
+        Mock Get-Item {
+            param($LiteralPath)
+            if ([string]$LiteralPath -eq $parent) {
+                return [pscustomobject]@{ Attributes = [IO.FileAttributes]::ReparsePoint }
+            }
+            return [pscustomobject]@{ Attributes = [IO.FileAttributes]::Directory }
+        } -ParameterFilter { $LiteralPath }
+        Mock Remove-TreeSafe { }
+        Mock Remove-LinkOnly { }
+
+        $result = Remove-PathSafe -Path $target -Stage 'ancestor-test'
+        $result | Should -BeFalse
+        $script:Stats.Deleted | Should -Be 0
+        $script:Stats.Failed | Should -Be 1
+        Should -Invoke Remove-TreeSafe -Times 0 -Exactly
+        Should -Invoke Remove-LinkOnly -Times 0 -Exactly
+        ($script:ErrorRecords[-1].Message -match '祖先路径包含 junction') | Should -BeTrue
+    }
 }
 
 Describe '默认作用域与显式开关' {
@@ -294,6 +319,13 @@ Describe '默认作用域与显式开关' {
         (Test-RegistryPathAllowed -Path 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -CurrentUserSid $sid).Allowed | Should -BeFalse
         (Test-RegistryPathAllowed -Path 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -CurrentUserSid $sid -AllUsers).Allowed | Should -BeTrue
         (Test-RegistryPathAllowed -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion' -CurrentUserSid $sid).Allowed | Should -BeFalse
+    }
+
+    It 'HKU\.DEFAULT 状态：默认排除、不存在跳过、未提权需管理员' {
+        (Get-WipeHkuDefaultStatus -AllUsers $false -Administrator $true -Exists $true) | Should -Be 'scope-excluded'
+        (Get-WipeHkuDefaultStatus -AllUsers $true -Administrator $true -Exists $false) | Should -Be 'skipped'
+        (Get-WipeHkuDefaultStatus -AllUsers $true -Administrator $false -Exists $true) | Should -Be 'requires-admin'
+        (Get-WipeHkuDefaultStatus -AllUsers $true -Administrator $true -Exists $true) | Should -Be 'would-delete'
     }
 }
 
@@ -1084,6 +1116,34 @@ Describe 'Appx 清单保存与重注册' {
         Mock Remove-AppxPackage { }
         $result = Reset-WipeAppxPackage -App $app -StagingRoot $TestDrive
         $result.Status | Should -Be 'skipped'
+        Should -Invoke Remove-AppxPackage -Times 0 -Exactly
+    }
+
+    It '清单暂存失败时 fail-closed：不删除包' {
+        $install = Join-Path $TestDrive ('appx-nostage-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        # 用一个普通文件冒充暂存目录，New-Item -ItemType Directory 必然失败
+        $stageFile = Join-Path $TestDrive ('appx-stage-file-{0}' -f [guid]::NewGuid().ToString('N'))
+        Set-Content -LiteralPath $stageFile -Value 'not-a-directory'
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        Mock Remove-AppxPackage { }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $stageFile
+        $result.Status | Should -Be 'manifest-unavailable'
+        $result.Message | Should -Match 'fail-closed'
+        Should -Invoke Remove-AppxPackage -Times 0 -Exactly
+    }
+
+    It '未提供清单暂存目录时 fail-closed：不删除包' {
+        $install = Join-Path $TestDrive ('appx-nostage2-{0}' -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $install 'AppxManifest.xml') -Value '<Package/>'
+        $app = [pscustomobject]@{ Name = 'MSTeams'; PackageFullName = 'MSTeams_1.0_x64__8wekyb3d8bbwe'; InstallLocation = $install }
+        Mock Remove-AppxPackage { }
+
+        $result = Reset-WipeAppxPackage -App $app -StagingRoot $null
+        $result.Status | Should -Be 'manifest-unavailable'
         Should -Invoke Remove-AppxPackage -Times 0 -Exactly
     }
 }

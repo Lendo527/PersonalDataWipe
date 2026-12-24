@@ -142,8 +142,8 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.3.0"
-$script:BuildDate = "2026-12-23"
+$script:Version = "2.4.0"
+$script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
 $script:DeleteRetryDelayMs = 500
@@ -1022,6 +1022,20 @@ function Test-RegistryPathAllowed {
     return $verdict
 }
 
+# HKU\.DEFAULT 计划状态（纯函数）：默认不处理；-AllUsers 下再区分不存在 / 需管理员
+function Get-WipeHkuDefaultStatus {
+    param(
+        [bool]$AllUsers = $false,
+        [bool]$Administrator = $false,
+        [bool]$Exists = $true
+    )
+    if (-not $AllUsers) { return 'scope-excluded' }
+    # 先判权限：非管理员可能读不到 HKU\.DEFAULT，避免把“无权限”误报为“不存在”
+    if (-not $Administrator) { return 'requires-admin' }
+    if (-not $Exists) { return 'skipped' }
+    return 'would-delete'
+}
+
 # ============================================================
 # 运行时辅助（有副作用）
 # ============================================================
@@ -1418,7 +1432,9 @@ $script:WipePlanCatalog = [ordered]@{
         @{ Kind = 'registry'; Path = 'HKCU:\Software\Unity Technologies'; Stage = 'M16 Unity' }
         @{ Path = '%APPDATA%\Steam'; Stage = 'M16 Steam' }
         @{ Path = '%LOCALAPPDATA%\Steam'; Stage = 'M16 Steam' }
-        @{ Kind = 'dynamic'; Path = '<SteamPath>\config'; Stage = 'M16 Steam'; Detail = 'SteamPath 来自 HKCU\Software\Valve\Steam（只读）' }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\config'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'SteamPath 来自 HKCU\Software\Valve\Steam（只读）' }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\steamapps\loginusers.vdf'; Action = 'DeletePath'; Stage = 'M16 Steam'; Detail = 'Steam 登录账户文件' }
+        @{ Kind = 'dynamic'; Resolve = 'steampath'; Path = '<SteamPath>\ssfn*'; Action = 'DeletePathWildcard'; Stage = 'M16 Steam'; Detail = 'Steam 令牌文件（通配符）' }
         @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Config'; Stage = 'M16 Epic' }
         @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\Logs'; Stage = 'M16 Epic' }
         @{ Path = '%LOCALAPPDATA%\EpicGames\EpicGamesLauncher\Saved\webengine'; Stage = 'M16 Epic' }
@@ -1567,14 +1583,15 @@ $script:WipePlanCatalog = [ordered]@{
         @{ Path = '%LOCALAPPDATA%\Microsoft\Office\15.0\Licensing'; Stage = 'M20.2 Office' }
         @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AAD.BrokerPlugin*'; Stage = 'M20.3 AAD' }
         @{ Kind = 'wildcard'; Path = '%LOCALAPPDATA%\Packages\Microsoft.AccountsControl*'; Stage = 'M20.3 AAD' }
-        @{ Kind = 'command'; Path = '当前用户 Appx（预配应用重置）'; Action = 'ResetAppx'; Stage = 'M20.4 Appx'; Detail = '先保存清单再重注册；排除 Edge Stable；禁止 -AllUsers' }
+        @{ Kind = 'command'; Resolve = 'appx'; Path = '当前用户 Appx（预配应用重置）'; Action = 'ResetAppx'; Stage = 'M20.4 Appx'; Detail = '先保存清单再重注册；排除 Edge Stable；禁止 -AllUsers' }
         @{ Kind = 'service'; Path = 'TokenBroker'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
         @{ Kind = 'service'; Path = 'wlidsvc'; Action = 'StopService'; Stage = 'M20.5 Reg'; Detail = '停止后按原状态恢复' }
         @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg' }
         @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\IdentityStore'; Stage = 'M20.5 Reg' }
         @{ Kind = 'registry'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ProtectedStorage'; Stage = 'M20.5 Reg' }
+        @{ Kind = 'registryValue'; Path = 'HKCU:\Software\Microsoft\Internet Explorer\Main'; ValueName = 'Identity'; Action = 'DeleteRegistryValue'; Stage = 'M20.5 Reg'; Detail = '删除 Identity 注册表值（非子键）' }
         @{ Kind = 'registry'; Path = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'; Stage = 'M20.5 Reg'; Detail = '需 -AllUsers' }
-        @{ Kind = 'dynamic'; Path = 'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'; Action = 'DeleteRegistryKey'; Stage = 'M20.5 HKU'; Detail = '只读枚举已加载的其他用户配置单元' }
+        @{ Kind = 'dynamic'; Resolve = 'hku-sids'; Path = 'HKU\S-1-5-21-*\Software\Microsoft\IdentityCRL'; Action = 'DeleteRegistryKey'; Stage = 'M20.5 HKU'; Detail = '只读枚举已加载的其他用户配置单元' }
         @{ Kind = 'command'; Path = '凭据管理器条目（Target 脱敏）'; Action = 'DeleteCredential'; Stage = 'M20.6 Cred' }
         @{ Kind = 'command'; Path = 'PasswordVault 凭据'; Action = 'ClearPasswordVault'; Stage = 'M20.6 Cred' }
         @{ Kind = 'dynamic'; Path = '%APPDATA%\Microsoft\Protect\{SID}'; Stage = 'M20.7 DPAPI'; Detail = '仅当前用户 SID 的 DPAPI 主密钥' }
@@ -1643,15 +1660,17 @@ function New-WipePlanDescriptor {
         [string]$Path,
         [string]$Action,
         [string]$Kind,
-        [string]$Detail = ''
+        [string]$Detail = '',
+        [string]$ValueName = ''
     )
     return [pscustomobject]@{
-        Module = $Module
-        Stage  = $Stage
-        Path   = $Path
-        Action = $Action
-        Kind   = $Kind
-        Detail = $Detail
+        Module    = $Module
+        Stage     = $Stage
+        Path      = $Path
+        Action    = $Action
+        Kind      = $Kind
+        Detail    = $Detail
+        ValueName = $ValueName
     }
 }
 
@@ -1674,6 +1693,102 @@ function Get-WipePlanEntryTargets {
     $path = Expand-WipePlanPath -Path ([string]$Entry.Path)
     $items = @()
     $total = 0
+    # 动态目标解析（只读）：把确认页里原本只有一行的占位符展开成实际目标，避免漏报
+    if ($Entry.Resolve -eq 'appx') {
+        if ($script:Options.AllUsers) {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                -Detail 'blocked-by-design：-AllUsers 下不重置 Appx（会破坏其他账户的包注册）')
+        } else {
+            $apps = @()
+            $lookupError = $null
+            try {
+                $apps = @(Get-AppxPackage -ErrorAction Stop | Where-Object { Test-AppxPackageTargeted -Name $_.Name })
+            } catch {
+                $lookupError = $_.Exception.Message
+            }
+            if ($lookupError) {
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                    -Detail "Appx 枚举失败: $lookupError")
+            } elseif ($apps.Count -eq 0) {
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                    -Detail '未发现需要重置的预装应用')
+            } else {
+                foreach ($app in $apps) {
+                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$app.Name) -Action 'ResetAppx' -Kind 'appx' `
+                        -Detail '先保存清单再重注册；清单保存失败则跳过删除（fail-closed）'
+                }
+            }
+        }
+        $total = [int]$items.Count
+        return [pscustomobject]@{ Items = @($items); Total = $total }
+    }
+    if ($Entry.Resolve -eq 'hku-sids') {
+        $sidKeys = @()
+        $enumError = $null
+        try {
+            $sidKeys = @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -Force -ErrorAction Stop |
+                Where-Object { $_.PSChildName -match '^S-1-5-21-' })
+        } catch {
+            $enumError = $_.Exception.Message
+        }
+        if ($enumError) {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
+                -Detail "HKU 枚举失败: $enumError")
+        } elseif ($sidKeys.Count -eq 0) {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
+                -Detail '未枚举到已加载的其他用户配置单元（其他用户需已登录）')
+        } else {
+            foreach ($sidKey in $sidKeys) {
+                $sidName = [string]$sidKey.PSChildName
+                $sidPath = "Registry::HKEY_USERS\{0}\Software\Microsoft\IdentityCRL" -f $sidName
+                $sidDetail = if ($script:CurrentUserSid -and $sidName -eq $script:CurrentUserSid) { '当前用户' } else { '其他用户（需 -AllUsers）' }
+                $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $sidPath -Action 'DeleteRegistryKey' -Kind 'registry' -Detail $sidDetail
+            }
+        }
+        $total = [int]$items.Count
+        return [pscustomobject]@{ Items = @($items); Total = $total }
+    }
+    if ($Entry.Resolve -eq 'steampath') {
+        $steamRoot = $null
+        try {
+            $steamProperty = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'SteamPath' -ErrorAction Stop
+            if ($steamProperty -and $steamProperty.SteamPath) {
+                $steamRoot = Get-NormalizedTargetPath -Path ([string]$steamProperty.SteamPath)
+            }
+        } catch {
+            $steamRoot = $null
+        }
+        if (-not $steamRoot) {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' `
+                -Detail 'SteamPath 不可用（HKCU 未配置或不是绝对路径）')
+            $total = 1
+            return [pscustomobject]@{ Items = @($items); Total = $total }
+        }
+        $relative = ([string]$Entry.Path) -replace '^<SteamPath>\\?', ''
+        $resolvedPath = $steamRoot.TrimEnd('\') + '\' + $relative.TrimStart('\')
+        if ([string]$Entry.Action -eq 'DeletePathWildcard') {
+            $matches = @()
+            $lookupError = $null
+            try { $matches = @(Get-Item -Path $resolvedPath -Force -ErrorAction Stop | Where-Object { $_ }) } catch { $lookupError = $_.Exception.Message }
+            if ($matches.Count -eq 0) {
+                $missingDetail = if ($lookupError -and $lookupError -notmatch '(?i)(does not exist|cannot find|找不到|不存在)') {
+                    "通配符枚举失败: $lookupError"
+                } else {
+                    '无匹配项'
+                }
+                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePathWildcard' -Kind 'wildcard' `
+                    -Detail $missingDetail)
+            } else {
+                foreach ($match in $matches) {
+                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action 'DeletePathWildcard' -Kind 'path' -Detail $detail
+                }
+            }
+        } else {
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePath' -Kind 'path' -Detail $detail)
+        }
+        $total = [int]$items.Count
+        return [pscustomobject]@{ Items = @($items); Total = $total }
+    }
     switch ($kind) {
         'path' {
             $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail $detail)
@@ -1681,6 +1796,12 @@ function Get-WipePlanEntryTargets {
         }
         'registry' {
             $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'registry' -Detail $detail)
+            $total = 1
+        }
+        'registryValue' {
+            $valueName = [string]$Entry.ValueName
+            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryValue' -Kind 'registryValue' `
+                -Detail $detail -ValueName $valueName)
             $total = 1
         }
         'service' {
@@ -1722,15 +1843,20 @@ function Get-WipePlanEntryTargets {
         'children' {
             $children = @()
             $enumError = $null
-            try {
-                $children = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue)
-            } catch {
-                $enumError = $_.Exception.Message
+            $exists = $false
+            try { $exists = Test-Path -LiteralPath $path } catch { $exists = $false }
+            if ($exists) {
+                try {
+                    # -ErrorAction Stop：把拒绝访问等枚举失败显式暴露为 [ERROR]，不伪装成“空目录”
+                    $children = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
+                } catch {
+                    $enumError = $_.Exception.Message
+                }
             }
             if ($enumError) {
                 $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail "目录枚举失败: $enumError")
                 $total = 1
-            } elseif ($children.Count -eq 0) {
+            } elseif (-not $exists -or $children.Count -eq 0) {
                 $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail '目录不存在或为空')
                 $total = 1
             } else {
@@ -1793,9 +1919,10 @@ function Get-WipePlanChildEntries {
     $omitted = 0
     $enumError = $null
     try {
-        $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+        $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
     } catch {
-        return [pscustomobject]@{ Children = @(); Omitted = 0; Error = $_.Exception.Message }
+        $enumError = $_.Exception.Message
+        return [pscustomobject]@{ Children = @(); Omitted = 0; Error = $enumError }
     }
     $index = 0
     foreach ($child in $children) {
@@ -1816,7 +1943,7 @@ function Get-WipePlanChildEntries {
                 $entry.Link = $true
             } elseif ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::Directory)) {
                 $entry.Type = '目录'
-                $entry.EntryCount = @(Get-ChildItem -LiteralPath $child.FullName -Force -ErrorAction SilentlyContinue).Count
+                $entry.EntryCount = @(Get-ChildItem -LiteralPath $child.FullName -Force -ErrorAction Stop).Count
             } else {
                 $entry.SizeBytes = [long]$child.Length
             }
@@ -1846,6 +1973,7 @@ function Get-WipePlanItem {
         Status           = 'would-delete'
         Marker           = '[PLAN]'
         Detail           = [string]$Descriptor.Detail
+        ValueName        = [string]$Descriptor.ValueName
         SizeBytes        = $null
         EntryCount       = $null
         Children         = @()
@@ -1876,10 +2004,56 @@ function Get-WipePlanItem {
                     $item.Detail = '注册表键不存在'
                     break
                 }
-                if (-not $script:IsAdministrator -and $item.Path -match '(?i)(HKEY_USERS|^HKU[:\\])') {
+                if (-not $script:IsAdministrator -and $item.Path -match '(?i)(HKEY_USERS|^HKU[:\\])' -and
+                    (-not $script:CurrentUserSid -or ($item.Path -notmatch [regex]::Escape($script:CurrentUserSid)))) {
                     $item.Status = 'requires-admin'
                     $item.Marker = '[ADMIN]'
                     $item.Detail = '写入其他用户注册表需要管理员权限'
+                }
+            }
+            'registryValue' {
+                $item.Type = '注册表'
+                $verdict = Test-RegistryPathAllowed -Path $item.Path -AllUsers:$script:Options.AllUsers -CurrentUserSid $script:CurrentUserSid
+                if (-not $verdict.Allowed) {
+                    if ([string]$verdict.Reason -like 'Scope:*') {
+                        $item.Status = 'scope-excluded'
+                        $item.Marker = '[SCOPE]'
+                    } else {
+                        $item.Status = 'error'
+                        $item.Marker = '[ERROR]'
+                    }
+                    $item.Detail = [string]$verdict.Message
+                    break
+                }
+                $item.Path = [string]$verdict.FullPath
+                $exists = $false
+                try { $exists = Test-Path -LiteralPath $item.Path } catch { $exists = $false }
+                if (-not $exists) {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                    $item.Detail = '注册表键不存在'
+                    break
+                }
+                $value = $null
+                try { $value = Get-ItemProperty -LiteralPath $item.Path -Name $item.ValueName -ErrorAction Stop } catch { $value = $null }
+                if ($null -eq $value) {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                    $item.Detail = "注册表值 $($item.ValueName) 不存在"
+                }
+            }
+            'appx' {
+                $item.Type = 'Appx'
+                if ($item.Detail -like 'Appx 枚举失败*') {
+                    $item.Status = 'error'
+                    $item.Marker = '[ERROR]'
+                } elseif ($item.Detail -like '未发现*') {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                } elseif ($script:Options.AllUsers) {
+                    $item.Status = 'scope-excluded'
+                    $item.Marker = '[SCOPE]'
+                    $item.Detail = 'blocked-by-design：-AllUsers 下不重置 Appx'
                 }
             }
             'service' {
@@ -1910,7 +2084,12 @@ function Get-WipePlanItem {
             }
             'dynamic' {
                 $item.Type = '动态'
-                if (-not $item.Detail) { $item.Detail = '按实际磁盘 / 系统状态只读枚举' }
+                if ([string]$item.Detail -like 'SteamPath 不可用*') {
+                    $item.Status = 'missing'
+                    $item.Marker = '[MISSING]'
+                } elseif (-not $item.Detail) {
+                    $item.Detail = '按实际磁盘 / 系统状态只读枚举'
+                }
             }
             'wildcard' {
                 $item.Type = '动态'
@@ -1924,6 +2103,13 @@ function Get-WipePlanItem {
                 }
             }
             default {
+                # 目录 / 通配符枚举失败已在描述中标注，必须显示为 [ERROR]，不能伪装成可删除目标
+                if ([string]$item.Detail -match '^(目录枚举失败|通配符枚举失败|HKU 枚举失败|Appx 枚举失败)') {
+                    $item.Type = '路径'
+                    $item.Status = 'error'
+                    $item.Marker = '[ERROR]'
+                    break
+                }
                 $full = Get-NormalizedTargetPath -Path $item.Path
                 if (-not $full) {
                     $item.Type = '路径'
@@ -1982,13 +2168,27 @@ function Get-WipePlanItem {
                 }
                 $isDirectory = [bool]$fsItem.PSIsContainer
                 if (-not $isDirectory -and ($fsItem.Attributes -band [IO.FileAttributes]::Directory)) { $isDirectory = $true }
+                # 祖先目录链含 junction / 符号链接：实际删除会拒绝，预览也必须提前暴露
+                $ancestorLink = Get-WipeAncestorReparsePoint -Path $full
+                if ($ancestorLink) {
+                    $item.Type = if ($isDirectory) { '目录' } else { '文件' }
+                    $item.Status = 'error'
+                    $item.Marker = '[ERROR]'
+                    $item.Detail = '祖先路径包含 junction/符号链接，实际会拒绝删除'
+                    break
+                }
                 if ($isDirectory) {
                     $item.Type = '目录'
-                    $item.EntryCount = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction SilentlyContinue).Count
+                    $item.EntryCount = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count
                     if ($ExpandChildren) {
                         $listing = Get-WipePlanChildEntries -Path $full -Limit $ChildLimit -FullPreview:$FullPreview
                         $item.Children = @($listing.Children)
                         $item.OmittedChildren = [int]$listing.Omitted
+                        if ($listing.Error) {
+                            $item.Status = 'error'
+                            $item.Marker = '[ERROR]'
+                            $item.Detail = "目录枚举失败: $($listing.Error)"
+                        }
                     }
                 } else {
                     $item.Type = '文件'
@@ -2109,7 +2309,11 @@ function Format-WipePlanTargetLine {
         [object]$Item,
         [switch]$FullPreview
     )
-    $pathText = if ($FullPreview) { [string]$Item.Path } else { Protect-WipeText -Text ([string]$Item.Path) }
+    $displayPath = [string]$Item.Path
+    if ([string]$Item.Kind -eq 'registryValue' -and $Item.ValueName) {
+        $displayPath = $displayPath.TrimEnd('\') + '\' + [string]$Item.ValueName
+    }
+    $pathText = if ($FullPreview) { $displayPath } else { Protect-WipeText -Text $displayPath }
     $metaParts = @()
     if ($Item.Marker -eq '[LINK]') {
         $metaParts += '仅删链接本身，不跟随'
@@ -2202,9 +2406,35 @@ function Format-WipePlanPreview {
                 }
             }
         }
-        $remainingTargets = [int][math]::Max(0, [int]$module.Total - $printedTargets)
+        # 截断区里已检查出的异常项必须显式可见，不能被「其余 N 项」一并折叠
+        $hiddenItems = @($module.Items | Select-Object -Skip $printedTargets)
+        $extraPrinted = 0
+        foreach ($hidden in @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' -or $_.Marker -eq '[ADMIN]' })) {
+            $lines.Add((Format-WipePlanTargetLine -Item $hidden -FullPreview:$FullPreview))
+            $extraPrinted++
+        }
+        if ($extraPrinted -gt 0) {
+            $lines.Add(('  ↑ 以上 {0} 项位于截断区，但属于失败/需管理员项，已强制显示' -f $extraPrinted))
+        }
+        $remainingTargets = [int][math]::Max(0, [int]$module.Total - $printedTargets - $extraPrinted)
         if ($remainingTargets -gt 0) {
-            $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看' -f $remainingTargets))
+            $hiddenError = @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' }).Count
+            $hiddenScope = @($hiddenItems | Where-Object { $_.Marker -eq '[SCOPE]' }).Count
+            $hiddenAdmin = @($hiddenItems | Where-Object { $_.Marker -eq '[ADMIN]' }).Count
+            $hiddenProtect = @($hiddenItems | Where-Object { $_.Marker -eq '[PROTECT]' }).Count
+            $hiddenMissing = @($hiddenItems | Where-Object { $_.Marker -eq '[MISSING]' }).Count
+            $statusNote = ''
+            $notes = @()
+            if ($hiddenError -gt 0) { $notes += ('失败 {0}' -f $hiddenError) }
+            if ($hiddenScope -gt 0) { $notes += ('作用域外 {0}' -f $hiddenScope) }
+            if ($hiddenAdmin -gt 0) { $notes += ('需管理员 {0}' -f $hiddenAdmin) }
+            if ($hiddenProtect -gt 0) { $notes += ('受保护 {0}' -f $hiddenProtect) }
+            if ($hiddenMissing -gt 0) { $notes += ('缺失 {0}' -f $hiddenMissing) }
+            if ($notes.Count -gt 0) { $statusNote = '（已检查项中：' + ($notes -join ' · ') + '）' }
+            if ($module.Omitted -gt 0) {
+                $statusNote += ('；另有 {0} 项未做存在性检查' -f $module.Omitted)
+            }
+            $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看{1}' -f $remainingTargets, $statusNote))
         }
     }
     $lines.Add('')
@@ -2345,6 +2575,28 @@ function Test-IsReparsePoint {
     } catch {
         return $false
     }
+}
+
+# 检查目标的祖先目录链（不含目标本身）是否含 reparse point。
+# 即使目标本身不是链接，父目录若是 junction，递归删除仍会穿透到链接目标，
+# 因此删除前必须逐级检查；返回第一个命中的祖先路径，未命中返回 $null。
+function Get-WipeAncestorReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $full = $null
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $null }
+    $parent = $null
+    try { $parent = [IO.Path]::GetDirectoryName($full) } catch { $parent = $null }
+    while (-not [string]::IsNullOrWhiteSpace($parent)) {
+        $item = $null
+        try { $item = Get-Item -LiteralPath $parent -Force -ErrorAction Stop } catch { $item = $null }
+        if ($item -and (Test-IsReparsePoint -Item $item)) { return $parent }
+        $next = $null
+        try { $next = [IO.Path]::GetDirectoryName($parent) } catch { $next = $null }
+        if ([string]::IsNullOrWhiteSpace($next) -or $next -eq $parent) { break }
+        $parent = $next
+    }
+    return $null
 }
 
 # 只删除链接本身（不递归到目标），用于 junction / 符号链接
@@ -2491,6 +2743,14 @@ function Remove-PathSafe {
             return $false
         }
     }
+    # 祖先目录链含 junction / 符号链接：删除子项会穿透到链接目标，直接拒绝（fail-closed）
+    $ancestorLink = Get-WipeAncestorReparsePoint -Path $Path
+    if ($ancestorLink) {
+        Write-Log "  $opId [REJECT] 祖先路径包含 junction/符号链接，已拒绝删除以避免穿透: $ancestorLink" -Level "Error"
+        Add-DryRunTarget -Target $Path -Action 'DeletePath' -Status 'skipped' -Detail "ancestor-junction: $ancestorLink"
+        Add-ErrorItem -Stage $Stage -Message "祖先路径包含 junction/符号链接（$ancestorLink），已拒绝删除: $Path"
+        return $false
+    }
     # 测试模式：只报告不删除
     if ($script:TestMode) {
         Write-Log "  $opId [TEST][FOUND] $Path" -Level "Warning"
@@ -2614,7 +2874,17 @@ function Remove-PathWildcard {
         $script:Stats.Skipped++
         return
     }
-    $items = @(Get-ChildItem -LiteralPath $parent -Filter $leaf -Force -ErrorAction SilentlyContinue)
+    $items = @()
+    try {
+        $items = @(Get-ChildItem -LiteralPath $parent -Filter $leaf -Force -ErrorAction Stop)
+    } catch {
+        $script:OpCounter++
+        $opId = "[#{0,4:D4}]" -f $script:OpCounter
+        Write-Log "  $opId [FAIL] 通配符枚举失败（无法判断是否存在匹配项）: $Pattern - $($_.Exception.Message)" -Level "Error"
+        Add-DryRunTarget -Target $Pattern -Action 'DeletePathWildcard' -Status 'skipped' -Detail 'enumeration-failed'
+        Add-ErrorItem -Stage $Stage -Message "通配符枚举失败: $Pattern - $($_.Exception.Message)"
+        return
+    }
     if ($items.Count -eq 0) {
         $script:OpCounter++
         $opId = "[#{0,4:D4}]" -f $script:OpCounter
@@ -3383,17 +3653,31 @@ function Reset-WipeAppxPackage {
         $result.Message = $sourceManifest
         return $result
     }
-    # 删除前保存清单副本：Remove-AppxPackage 可能连同 InstallLocation 一起移除
+    # fail-closed：删除前必须确认清单副本已成功落盘。若无法保存，
+    # Remove-AppxPackage 可能连安装目录一起删除，导致该包再也无法重注册。
+    if ([string]::IsNullOrWhiteSpace($StagingRoot)) {
+        $result.Status = 'manifest-unavailable'
+        $result.Message = '没有可用的清单暂存目录，已放弃删除（fail-closed）'
+        return $result
+    }
     $savedManifest = $null
-    if (-not [string]::IsNullOrWhiteSpace($StagingRoot)) {
-        try {
-            $packageStage = Join-Path $StagingRoot ([guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Path $packageStage -Force -ErrorAction Stop | Out-Null
-            $savedManifest = Join-Path $packageStage 'AppxManifest.xml'
-            Copy-Item -LiteralPath $sourceManifest -Destination $savedManifest -Force -ErrorAction Stop
-        } catch {
-            $savedManifest = $null
+    $stageError = $null
+    try {
+        $packageStage = Join-Path $StagingRoot ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $packageStage -Force -ErrorAction Stop | Out-Null
+        $savedManifest = Join-Path $packageStage 'AppxManifest.xml'
+        Copy-Item -LiteralPath $sourceManifest -Destination $savedManifest -Force -ErrorAction Stop
+        if ((Get-Item -LiteralPath $savedManifest -Force -ErrorAction Stop).Length -le 0) {
+            throw '保存的 AppxManifest.xml 为空'
         }
+    } catch {
+        $stageError = $_.Exception.Message
+        $savedManifest = $null
+    }
+    if (-not $savedManifest -or -not (Test-Path -LiteralPath $savedManifest)) {
+        $result.Status = 'manifest-unavailable'
+        $result.Message = "删除前保存 AppxManifest.xml 失败，已放弃删除（fail-closed）: $stageError"
+        return $result
     }
     try {
         Remove-AppxPackage -Package $App.PackageFullName -ErrorAction Stop
@@ -3498,7 +3782,7 @@ function Invoke-M20MicrosoftUltimate {
     try {
         # 只枚举当前用户（不传 -AllUsers），与真实运行保持一致
         # 显式排除 Microsoft.MicrosoftEdge.Stable：该包通常拒绝移除，且移除后无法可靠重注册
-        $userApps = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { Test-AppxPackageTargeted -Name $_.Name })
+        $userApps = @(Get-AppxPackage -ErrorAction Stop | Where-Object { Test-AppxPackageTargeted -Name $_.Name })
     } catch {
         Add-ErrorItem -Stage "M20.4 Appx" -Message "枚举 Appx 失败: $($_.Exception.Message)"
     }
@@ -3506,17 +3790,21 @@ function Invoke-M20MicrosoftUltimate {
         Write-Log "  当前用户无可重置的预配应用" -Level "Info"
     }
     $appxStageRoot = $null
+    $appxCanReset = $true
     try {
         if (-not $script:TestMode -and $userApps.Count -gt 0) {
             $appxStageRoot = Join-Path ([IO.Path]::GetTempPath()) ("PersonalDataWipe_appx_{0}" -f [guid]::NewGuid().ToString('N'))
             try {
                 New-Item -ItemType Directory -Path $appxStageRoot -Force -ErrorAction Stop | Out-Null
             } catch {
-                Write-Log "  [WARN] 无法创建 Appx 清单暂存目录，将直接使用安装目录清单: $($_.Exception.Message)" -Level "Warning"
+                # fail-closed：无法保存清单就不删除任何包，避免包被移除后无法重注册
+                $appxCanReset = $false
                 $appxStageRoot = $null
+                Write-Log "  [FAIL] 无法创建 Appx 清单暂存目录，本次跳过所有 Appx 重置（fail-closed）: $($_.Exception.Message)" -Level "Error"
+                Add-ErrorItem -Stage "M20.4 Appx" -Message "无法创建清单暂存目录，已跳过 Appx 重置（fail-closed）: $($_.Exception.Message)"
             }
         }
-        foreach ($app in $userApps) {
+        foreach ($app in @($userApps | Where-Object { $appxCanReset })) {
             $reset = Reset-WipeAppxPackage -App $app -StagingRoot $appxStageRoot -TestMode:$script:TestMode
             switch ($reset.Status) {
                 'planned' {
@@ -3527,6 +3815,10 @@ function Invoke-M20MicrosoftUltimate {
                 'skipped' {
                     Write-Log "  [SKIP] $($app.Name)：$($reset.Message)，跳过重置" -Level "Info"
                     $script:Stats.Skipped++
+                }
+                'manifest-unavailable' {
+                    Write-Log "  [FAIL] 未重置（清单不可用，fail-closed）: $($app.Name) - $($reset.Message)" -Level "Error"
+                    Add-ErrorItem -Stage "M20.4 Appx" -Message "未重置 $($app.Name)（fail-closed）: $($reset.Message)"
                 }
                 'registered' {
                     Write-Log "  已重置: $($app.Name)（用清单重新注册）" -Level "Success"
@@ -3564,15 +3856,21 @@ function Invoke-M20MicrosoftUltimate {
         if (-not $script:IsAdministrator) {
             Write-Log "  [TEST][NEEDS-ADMIN] 停止服务与写入 HKU 需要管理员权限，真实运行前请提权" -Level "Warning"
         }
-        if ($script:Options.AllUsers) {
-            $hkuDefaultStatus = if ($script:IsAdministrator) { 'would-delete' } else { 'requires-admin' }
-            Add-DryRunTarget -Target 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -Action 'DeleteRegistryKey' -Status $hkuDefaultStatus
-        } else {
-            Add-DryRunTarget -Target 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL' -Action 'DeleteRegistryKey' -Status 'scope-excluded' -Detail '需 -AllUsers'
+        $hkuDefaultPath = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'
+        $hkuDefaultExists = $false
+        try { $hkuDefaultExists = Test-Path -LiteralPath 'Registry::HKEY_USERS\.DEFAULT\Software\Microsoft\IdentityCRL' } catch { $hkuDefaultExists = $false }
+        $hkuDefaultStatus = Get-WipeHkuDefaultStatus -AllUsers:([bool]$script:Options.AllUsers) `
+            -Administrator:([bool]$script:IsAdministrator) -Exists:$hkuDefaultExists
+        $hkuDefaultDetail = switch ($hkuDefaultStatus) {
+            'scope-excluded' { '需 -AllUsers' }
+            'skipped'        { 'not-found' }
+            'requires-admin' { '需要管理员权限' }
+            default          { '' }
         }
+        Add-DryRunTarget -Target $hkuDefaultPath -Action 'DeleteRegistryKey' -Status $hkuDefaultStatus -Detail $hkuDefaultDetail
         # 测试模式同样做只读枚举，保证测试目标集与真实运行一致
         try {
-            $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue |
+            $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction Stop |
                 Where-Object { $_.PSChildName -match "^S-1-5-21-" })
             if ($sidPaths.Count -eq 0) {
                 Write-Log "  [TEST] HKU 下未枚举到 S-1-5-21-* 配置单元（其他用户需已登录才加载）" -Level "Warning"
@@ -3631,18 +3929,35 @@ function Invoke-M20MicrosoftUltimate {
                 }
             }
             # HKU\.DEFAULT 属于机器级默认配置单元，默认不处理
-            if ($script:Options.AllUsers) {
-                $regResult = Invoke-NativeCommand -FilePath "reg.exe" -Arguments @("delete", "HKU\.DEFAULT\Software\Microsoft\IdentityCRL", "/f") -SuccessExitCodes @(0, 1)
-                if ($regResult.Ok) {
-                    if ($regResult.Code -eq 0) { Write-Log "  [REGDEL] HKU\.DEFAULT\Software\Microsoft\IdentityCRL" -Level "Success" }
-                } else {
-                    Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $($regResult.Code)"
-                }
-            } else {
+            if (-not $script:Options.AllUsers) {
                 Write-Log "  [SCOPE] 跳过 HKU\.DEFAULT 的 IdentityCRL（需 -AllUsers）" -Level "Warning"
+            } else {
+                $hkuDefaultRegPath = 'HKU\.DEFAULT\Software\Microsoft\IdentityCRL'
+                $hkuDefaultExists = $false
+                if (-not $script:IsAdministrator) {
+                    Write-Log "  [ADMIN] $hkuDefaultRegPath 需要管理员权限，已跳过（未删除）" -Level "Warning"
+                    Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL 需要管理员权限，未删除"
+                } else {
+                    try { $hkuDefaultExists = Test-Path -LiteralPath 'Registry::HKEY_USERS\.DEFAULT\Software\Microsoft\IdentityCRL' } catch { $hkuDefaultExists = $false }
+                    if (-not $hkuDefaultExists) {
+                        Write-Log "  [SKIP] $hkuDefaultRegPath 不存在" -Level "Info"
+                        $script:Stats.Skipped++
+                    } else {
+                        $regResult = Invoke-NativeCommand -FilePath "reg.exe" -Arguments @("delete", $hkuDefaultRegPath, "/f") -SuccessExitCodes @(0, 1)
+                        if ($regResult.Code -eq 0) {
+                            Write-Log "  [REGDEL] $hkuDefaultRegPath" -Level "Success"
+                            $script:Stats.Deleted++
+                        } elseif ($regResult.Code -eq 1) {
+                            Write-Log "  [SKIP] $hkuDefaultRegPath 不存在（reg 退出码 1）" -Level "Info"
+                            $script:Stats.Skipped++
+                        } else {
+                            Add-ErrorItem -Stage "M20.5 Reg" -Message "HKU\.DEFAULT IdentityCRL: reg 退出码 $($regResult.Code)"
+                        }
+                    }
+                }
             }
             try {
-                $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue |
+                $sidPaths = @(Get-ChildItem "Registry::HKEY_USERS" -ErrorAction Stop |
                     Where-Object { $_.PSChildName -match "^S-1-5-21-" })
                 foreach ($sidPath in $sidPaths) {
                     $identityCRLPath = Join-Path $sidPath.PSPath "Software\Microsoft\IdentityCRL"
