@@ -1,15 +1,38 @@
 PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 
-PersonalDataWipe.ps1 中的版本号（启动 banner 与 -Version 输出）来自脚本内
-$script:Version 常量；本文件记录版本历史与变更追溯。
+脚本内的 $script:Version / $script:BuildDate 常量是唯一真相源（启动 banner 直接引用常量）；
+本文件记录版本历史与变更追溯。
 
-每次发版需同步：脚本 $script:Version、本文件版本号、README 版本行。
-tests/PersonalDataWipe.Tests.ps1 会校验三处一致。
+发版时同步：脚本常量 → 本文件版本号 → README 版本行/发布日期 → annotated tag。
+CI 的 .github/scripts/verify-release.ps1 会校验这 4 项一致（有 tag 时一并校验 tag 名）；
+tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README，不再硬编码版本号。
 
-版本号: 2.4.0
+版本号: 2.5.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.5.0 - 第 3 轮修复 B（预览性能与输出口径）:
+     - -PreviewLimit 真正限制枚举：children / 通配符 / WSL 目标按上限提前停止
+       （Get-ChildItem | Select-Object -First N+1），不再先把整个目录读进内存；
+       只有 -FullPreview 才做完整递归
+     - 输出口径统一：统一为「计划 N 项 / 已展开 M 项 / 未展开 K 项」；提前停止时显示
+       「至少 N 项 … 其余未枚举」；类型与状态分项之和等于已展开项数
+     - -Yes / -NonInteractive / -TestMode / -DryRun 默认只显示计划路径与「内容未展开」，
+       不再逐子目录计数；DryRun 报告同样遵守，除非 -FullPreview
+     - 避免重复枚举：计划只生成一次（$script:LastPlan + 目录枚举缓存），
+       DryRun/TestMode 的模块枚举复用同一份目录结果；真实运行仍完整枚举，
+       删除路径与顺序完全不变（预览不参与删除决策）
+     - 消除 O(N²)：DryRunTargets 与计划 $items 改用 List[object]；
+       Get-DryRunModuleSummary 改为单次遍历，控制台与报告复用同一份汇总
+     - 服务停止失败不再双计：Stop-ServiceTracked 只记上下文，最终由 Test-ServiceStopped 判定一次
+     - 可选步骤（cipher / vssadmin）以 OPT 行进入模块汇总表，不再从表里消失
+     - 删除死代码 Get-WipePlanStatusMarker
+     - README：修正 -PreviewLimit 与「完整预览」的矛盾表述、示例数字与 VERSION 说明
+     - Pester：新增 9 项（提前停止、-FullPreview 完整枚举、汇总模式不展开、计划只生成一次、
+       List 顺序/统计、分项求和、单次遍历），并更新受影响的既有用例
+
 ------------------------------------------------------------------------
 
 2.4.0 - 第 3 轮修复 A（穿透 / 漏报 / fail-closed / 错误可见 / HKU .DEFAULT）:

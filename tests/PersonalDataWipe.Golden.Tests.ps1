@@ -335,17 +335,20 @@ Describe '系统服务：快照 / 停止失败 / 按原状态恢复' {
         Should -Invoke Start-Service -ParameterFilter { $Name -eq 'wlidsvc' } -Times 0 -Exactly
     }
 
-    It '停止失败计入 Failed，恢复失败也计入 Failed' {
+    It '停止失败只记上下文不计 Failed（由 Test-ServiceStopped 统一判定），恢复失败计入 Failed' {
         Mock Get-Service { param($Name) [pscustomobject]@{ Name = $Name; Status = 'Running'; StartType = 'Automatic' } }
         Mock Stop-Service { param($Name, $Force) throw 'stop denied' }
         Mock Start-Service { param($Name) throw 'start denied' }
 
         $snapshots = @(Stop-ServiceTracked -Names @('NgcSvc') -Stage 'M20.7 NGC')
-        $script:Stats.Failed | Should -Be 1
+        # 错误记录保留（可审计），但不在停止处重复计数
+        $script:Stats.Failed | Should -Be 0
         @($script:ErrorRecords)[0].Stage | Should -Be 'M20.7 NGC'
+        # 最终判定：服务确实仍未停止才计一次失败
+        @(Test-ServiceStopped -Names @('NgcSvc')).Count | Should -Be 1
 
         Restore-ServiceState -Snapshots $snapshots -Stage 'M20.7 NGC'
-        $script:Stats.Failed | Should -Be 2
+        $script:Stats.Failed | Should -Be 1
     }
 
     It 'Test-ServiceStopped 只报告仍未停止的服务' {

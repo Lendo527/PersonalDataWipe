@@ -142,7 +142,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ========== 版本与常量 ==========
-$script:Version = "2.4.0"
+$script:Version = "2.5.0"
 $script:BuildDate = "2026-12-24"
 $script:ProcStopTimeoutSec = 10
 $script:DeleteRetries = 3
@@ -159,7 +159,8 @@ $script:OpCounter = 0
 $script:TestMode = $false
 $script:TestModeExplicit = $false
 $script:DryRun = $false
-$script:DryRunTargets = @()
+# DryRun 目标用 List 累积：数组 += 在大目录（数万条）上是 O(N²) 引用拷贝
+$script:DryRunTargets = New-Object System.Collections.Generic.List[object]
 $script:DryRunFullReport = $false
 $script:DryRunMaxTargets = 5000
 $script:CurrentModule = $null
@@ -188,6 +189,11 @@ $script:Options = @{
 }
 $script:PreviewLimit = $PreviewLimit
 $script:FullPreview = [bool]$FullPreview
+# 计划枚举缓存：一次运行内同一目录只枚举一次（确认页 → DryRun/TestMode 模块复用）
+$script:PlanCache = @{}
+$script:LastPlan = $null
+$script:PlanGenerationCount = 0
+$script:PlanEnumLimit = 0
 $script:AllowedPathRoots = @()
 $script:DisabledMachineRoots = @()
 
@@ -663,13 +669,16 @@ function Export-WipeDryRunReport {
         [object[]]$Targets = $null,
         [object[]]$Modules = @(),
         [switch]$FullReport,
-        [int]$MaxTargets = 5000
+        [int]$MaxTargets = 5000,
+        # 控制台已经算过的同一份汇总可直接传入，避免报告再全量扫描一遍目标
+        [object]$Summary = $null,
+        [object[]]$ModuleRows = $null
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
-    if ($null -eq $Targets) { $Targets = @($script:DryRunTargets) }
+    if ($null -eq $Targets) { $Targets = [object[]]$script:DryRunTargets }
     if ($MaxTargets -le 0) { $MaxTargets = 5000 }
     $total = @($Targets).Count
-    $summary = Get-DryRunSummary -Targets $Targets
+    if ($null -eq $Summary) { $Summary = Get-DryRunSummary -Targets $Targets }
     $written = @($Targets | Select-Object -First $MaxTargets)
     $omitted = $total - $written.Count
     $scope = [pscustomobject]@{
@@ -681,7 +690,7 @@ function Export-WipeDryRunReport {
         IncludeVss         = [bool]$script:Options.IncludeVss
         Administrator      = [bool]$script:IsAdministrator
     }
-    $moduleRows = @(Get-DryRunModuleSummary -Targets $Targets -Modules $Modules -FullReport:$FullReport)
+    $moduleRows = if ($null -ne $ModuleRows) { @($ModuleRows) } else { @(Get-DryRunModuleSummary -Targets $Targets -Modules $Modules -FullReport:$FullReport) }
     if ($FullReport) {
         $warning = '本报告含原始个人数据（用户名/计算机名/绝对路径），请勿外发；核查后请删除。'
         $header = '⚠️ ' + $warning
@@ -1073,7 +1082,8 @@ function Initialize-WipeState {
     $script:TranscriptActive = $false
     $script:TestModeExplicit = $false
     $script:DryRun = [bool]($Options.ContainsKey('DryRun') -and $Options.DryRun)
-    $script:DryRunTargets = @()
+    Reset-DryRunTargets
+    Reset-WipePlanCache
     $script:DryRunFullReport = [bool]($Options.ContainsKey('FullReport') -and $Options.FullReport)
     $script:DryRunMaxTargets = if ($Options.ContainsKey('MaxReportTargets') -and [int]$Options.MaxReportTargets -gt 0) { [int]$Options.MaxReportTargets } else { 5000 }
     $script:PreviewLimit = if ($Options.ContainsKey('PreviewLimit') -and [int]$Options.PreviewLimit -gt 0) { [int]$Options.PreviewLimit } else { 50 }
@@ -1134,6 +1144,11 @@ function Add-ErrorItem {
 
 # ========== 辅助：DryRun 目标记录 ==========
 # 目标按原样保存在内存（-FullReport 需要原始路径）；控制台与报告出口统一脱敏。
+# 容器用 List[object]：数组 += 在大目录下是 O(N²)，且会放大 GC 压力。
+function Reset-DryRunTargets {
+    $script:DryRunTargets = New-Object System.Collections.Generic.List[object]
+}
+
 function Add-DryRunTarget {
     param(
         [string]$Target,
@@ -1148,16 +1163,25 @@ function Add-DryRunTarget {
         throw "Add-DryRunTarget: 未知状态 '$Status'（允许：$($allowedStatuses -join ', ')）"
     }
     $module = if ($script:CurrentModule) { $script:CurrentModule } else { 'Unknown' }
-    $script:DryRunTargets += [PSCustomObject]@{
+    # 兼容 dot-source / 测试里把 DryRunTargets 重置成数组的写法：首次写入时升级为 List
+    if ($script:DryRunTargets -isnot [System.Collections.Generic.List[object]]) {
+        $upgraded = New-Object System.Collections.Generic.List[object]
+        foreach ($existing in [object[]]$script:DryRunTargets) {
+            if ($null -ne $existing) { [void]$upgraded.Add($existing) }
+        }
+        $script:DryRunTargets = $upgraded
+    }
+    [void]$script:DryRunTargets.Add([PSCustomObject]@{
         Module = $module
         Target = $Target
         Action = $Action
         Status = $Status
         Detail = $Detail
-    }
+    })
 }
 
 # 按模块聚合 DryRun 目标（纯函数）：控制台只展示聚合行 + 少量样例，避免数万行刷屏
+# 单次遍历：先把每个模块的计数与样例累积到字典，再按模块表顺序输出（不再按模块各扫一遍全表）
 function Get-DryRunModuleSummary {
     param(
         [object[]]$Targets = @(),
@@ -1165,42 +1189,64 @@ function Get-DryRunModuleSummary {
         [switch]$FullReport,
         [int]$SampleCount = 3
     )
-    $moduleIds = @()
+    $order = New-Object System.Collections.Generic.List[string]
+    $names = @{}
     foreach ($module in @($Modules)) {
-        if ($module -and $module.Id) { $moduleIds += [string]$module.Id }
+        if (-not $module -or -not $module.Id) { continue }
+        $id = [string]$module.Id
+        if (-not $names.ContainsKey($id)) {
+            $names[$id] = [string]$module.Name
+            [void]$order.Add($id)
+        }
     }
+    $buckets = @{}
     foreach ($target in @($Targets)) {
-        if ($target -and $target.Module -and ($moduleIds -notcontains [string]$target.Module)) {
-            $moduleIds += [string]$target.Module
+        if (-not $target -or -not $target.Module) { continue }
+        $id = [string]$target.Module
+        if (-not $buckets.ContainsKey($id)) {
+            $buckets[$id] = [pscustomobject]@{
+                Total         = 0
+                WouldDelete   = 0
+                Skipped       = 0
+                RequiresAdmin = 0
+                ScopeExcluded = 0
+                Samples       = (New-Object System.Collections.Generic.List[string])
+            }
+            if (-not $names.ContainsKey($id)) {
+                $names[$id] = $id
+                [void]$order.Add($id)
+            }
+        }
+        $bucket = $buckets[$id]
+        $bucket.Total++
+        switch ([string]$target.Status) {
+            'would-delete'   { $bucket.WouldDelete++ }
+            'skipped'        { $bucket.Skipped++ }
+            'requires-admin' { $bucket.RequiresAdmin++ }
+            'scope-excluded' { $bucket.ScopeExcluded++ }
+        }
+        if ($SampleCount -gt 0 -and $bucket.Samples.Count -lt $SampleCount) {
+            $sampleTarget = if ($FullReport) { $target.Target } else { Protect-WipeText -Text $target.Target }
+            [void]$bucket.Samples.Add(('[{0}] {1}' -f $target.Status, $sampleTarget))
         }
     }
-    $rows = @()
-    foreach ($id in $moduleIds) {
-        $moduleTargets = @($Targets | Where-Object { $_ -and [string]$_.Module -eq $id })
-        $summary = Get-DryRunSummary -Targets $moduleTargets
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($id in $order) {
+        $bucket = $buckets[$id]
         # 控制台/报告只展示有目标的模块，避免 21 行空表
-        if ($summary.Total -eq 0) { continue }
-        $samples = @()
-        foreach ($sample in @($moduleTargets | Select-Object -First ([math]::Max(0, $SampleCount)))) {
-            $sampleTarget = if ($FullReport) { $sample.Target } else { Protect-WipeText -Text $sample.Target }
-            $samples += ('[{0}] {1}' -f $sample.Status, $sampleTarget)
-        }
-        $name = $id
-        foreach ($module in @($Modules)) {
-            if ($module -and [string]$module.Id -eq $id) { $name = [string]$module.Name; break }
-        }
-        $rows += [pscustomobject]@{
+        if (-not $bucket -or $bucket.Total -eq 0) { continue }
+        [void]$rows.Add([pscustomobject]@{
             Id            = $id
-            Name          = $name
-            Total         = $summary.Total
-            WouldDelete   = $summary.WouldDelete
-            Skipped       = $summary.Skipped
-            RequiresAdmin = $summary.RequiresAdmin
-            ScopeExcluded = $summary.ScopeExcluded
-            Samples       = @($samples)
-        }
+            Name          = $names[$id]
+            Total         = $bucket.Total
+            WouldDelete   = $bucket.WouldDelete
+            Skipped       = $bucket.Skipped
+            RequiresAdmin = $bucket.RequiresAdmin
+            ScopeExcluded = $bucket.ScopeExcluded
+            Samples       = [object[]]$bucket.Samples
+        })
     }
-    return @($rows)
+    return [object[]]$rows
 }
 
 # ============================================================
@@ -1610,6 +1656,73 @@ $script:WipePlanCatalog = [ordered]@{
     )
 }
 
+# 重置计划缓存（每次运行 / 每组测试前调用，避免跨运行复用旧枚举结果）
+function Reset-WipePlanCache {
+    $script:PlanCache = @{}
+    $script:LastPlan = $null
+    $script:PlanGenerationCount = 0
+    $script:PlanEnumLimit = 0
+}
+
+# 只读目录枚举（带提前停止）：最多读取 Limit+1 条，超出即判定「其余未枚举」
+# -AllowCache：同一次运行内同一目录只枚举一次，供确认页与 DryRun/TestMode 模块复用
+function Get-WipeDirectoryListing {
+    param(
+        [string]$Path,
+        [int]$Limit = 50,
+        [switch]$FullPreview,
+        [switch]$AllowCache
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return [pscustomobject]@{ Items = @(); Truncated = $false; Error = $null }
+    }
+    if ($Limit -lt 1) { $Limit = 1 }
+    $cacheKey = $null
+    if ($AllowCache) {
+        $cacheKey = ('{0}|{1}|{2}' -f $Path.ToLowerInvariant(), $Limit, [bool]$FullPreview)
+        if ($script:PlanCache.ContainsKey($cacheKey)) { return $script:PlanCache[$cacheKey] }
+    }
+    $listing = [pscustomobject]@{ Items = @(); Truncated = $false; Error = $null }
+    try {
+        $raw = if ($FullPreview) {
+            @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
+        } else {
+            # 只取 Limit+1 条：满足 -First 后 PowerShell 会停止上游，不再枚举整个目录
+            @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First ($Limit + 1))
+        }
+        $truncated = (-not $FullPreview) -and ($raw.Count -gt $Limit)
+        $items = if ($truncated) { @($raw | Select-Object -First $Limit) } else { $raw }
+        $listing = [pscustomobject]@{ Items = [object[]]$items; Truncated = [bool]$truncated; Error = $null }
+    } catch {
+        $listing = [pscustomobject]@{ Items = @(); Truncated = $false; Error = $_.Exception.Message }
+    }
+    if ($cacheKey) { $script:PlanCache[$cacheKey] = $listing }
+    return $listing
+}
+
+# 模块侧目录枚举：DryRun / TestMode 复用确认页的同一份枚举结果（不再二次全量枚举）；
+# 真实运行始终完整枚举，删除集合与顺序完全不变（预览不参与删除决策）。
+function Get-WipeModuleChildItem {
+    param(
+        [string]$Path,
+        # 真实运行的枚举参数必须与 v2.4.0 完全一致（是否包含隐藏项由调用方决定），
+        # 否则会改变实际删除集合
+        [switch]$Force
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @() }
+    if ($script:DryRun -or $script:TestMode) {
+        # 与确认页使用同一个上限，保证缓存键一致（否则会因 Limit 不同而重新枚举）
+        $limit = if ($script:PlanEnumLimit -gt 0) { $script:PlanEnumLimit } else { $script:PreviewLimit }
+        $listing = Get-WipeDirectoryListing -Path $Path -Limit $limit -FullPreview:$script:FullPreview -AllowCache
+        if ($listing.Error) { return @() }
+        return [object[]]$listing.Items
+    }
+    if ($Force) {
+        return @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    }
+    return @(Get-ChildItem -LiteralPath $Path -ErrorAction SilentlyContinue)
+}
+
 # 展开计划占位符（纯函数）：自己处理 %VAR%（含 ProgramFiles(x86) 这类带括号的变量名）
 function Expand-WipePlanPath {
     param(
@@ -1638,19 +1751,6 @@ function Format-WipePlanSize {
     if ($Bytes -lt 1048576) { return ([string]::Format($culture, '{0:0.0} KB', ($Bytes / 1024.0))) }
     if ($Bytes -lt 1073741824) { return ([string]::Format($culture, '{0:0.0} MB', ($Bytes / 1048576.0))) }
     return ([string]::Format($culture, '{0:0.0} GB', ($Bytes / 1073741824.0)))
-}
-
-# 状态 → 控制台标记（纯函数）
-function Get-WipePlanStatusMarker {
-    param([string]$Status)
-    switch ($Status) {
-        'scope-excluded' { return '[SCOPE]' }
-        'protect' { return '[PROTECT]' }
-        'requires-admin' { return '[ADMIN]' }
-        'missing' { return '[MISSING]' }
-        'error' { return '[ERROR]' }
-        default { return '[PLAN]' }
-    }
 }
 
 function New-WipePlanDescriptor {
@@ -1691,13 +1791,14 @@ function Get-WipePlanEntryTargets {
     $stage = [string]$Entry.Stage
     $detail = if ($Entry.Detail) { [string]$Entry.Detail } else { '' }
     $path = Expand-WipePlanPath -Path ([string]$Entry.Path)
-    $items = @()
+    $items = New-Object System.Collections.Generic.List[object]
     $total = 0
+    $unenumerated = $false
     # 动态目标解析（只读）：把确认页里原本只有一行的占位符展开成实际目标，避免漏报
     if ($Entry.Resolve -eq 'appx') {
         if ($script:Options.AllUsers) {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
-                -Detail 'blocked-by-design：-AllUsers 下不重置 Appx（会破坏其他账户的包注册）')
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                -Detail 'blocked-by-design：-AllUsers 下不重置 Appx（会破坏其他账户的包注册）'))
         } else {
             $apps = @()
             $lookupError = $null
@@ -1707,20 +1808,20 @@ function Get-WipePlanEntryTargets {
                 $lookupError = $_.Exception.Message
             }
             if ($lookupError) {
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
-                    -Detail "Appx 枚举失败: $lookupError")
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                    -Detail "Appx 枚举失败: $lookupError"))
             } elseif ($apps.Count -eq 0) {
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
-                    -Detail '未发现需要重置的预装应用')
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'ResetAppx' -Kind 'appx' `
+                    -Detail '未发现需要重置的预装应用'))
             } else {
                 foreach ($app in $apps) {
-                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$app.Name) -Action 'ResetAppx' -Kind 'appx' `
-                        -Detail '先保存清单再重注册；清单保存失败则跳过删除（fail-closed）'
+                    [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$app.Name) -Action 'ResetAppx' -Kind 'appx' `
+                        -Detail '先保存清单再重注册；清单保存失败则跳过删除（fail-closed）'))
                 }
             }
         }
         $total = [int]$items.Count
-        return [pscustomobject]@{ Items = @($items); Total = $total }
+        return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $false }
     }
     if ($Entry.Resolve -eq 'hku-sids') {
         $sidKeys = @()
@@ -1732,21 +1833,21 @@ function Get-WipePlanEntryTargets {
             $enumError = $_.Exception.Message
         }
         if ($enumError) {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
-                -Detail "HKU 枚举失败: $enumError")
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
+                -Detail "HKU 枚举失败: $enumError"))
         } elseif ($sidKeys.Count -eq 0) {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
-                -Detail '未枚举到已加载的其他用户配置单元（其他用户需已登录）')
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryKey' -Kind 'registry' `
+                -Detail '未枚举到已加载的其他用户配置单元（其他用户需已登录）'))
         } else {
             foreach ($sidKey in $sidKeys) {
                 $sidName = [string]$sidKey.PSChildName
                 $sidPath = "Registry::HKEY_USERS\{0}\Software\Microsoft\IdentityCRL" -f $sidName
                 $sidDetail = if ($script:CurrentUserSid -and $sidName -eq $script:CurrentUserSid) { '当前用户' } else { '其他用户（需 -AllUsers）' }
-                $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $sidPath -Action 'DeleteRegistryKey' -Kind 'registry' -Detail $sidDetail
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $sidPath -Action 'DeleteRegistryKey' -Kind 'registry' -Detail $sidDetail))
             }
         }
         $total = [int]$items.Count
-        return [pscustomobject]@{ Items = @($items); Total = $total }
+        return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $false }
     }
     if ($Entry.Resolve -eq 'steampath') {
         $steamRoot = $null
@@ -1759,10 +1860,9 @@ function Get-WipePlanEntryTargets {
             $steamRoot = $null
         }
         if (-not $steamRoot) {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' `
-                -Detail 'SteamPath 不可用（HKCU 未配置或不是绝对路径）')
-            $total = 1
-            return [pscustomobject]@{ Items = @($items); Total = $total }
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' `
+                -Detail 'SteamPath 不可用（HKCU 未配置或不是绝对路径）'))
+            return [pscustomobject]@{ Items = [object[]]$items; Total = 1; Unenumerated = $false }
         }
         $relative = ([string]$Entry.Path) -replace '^<SteamPath>\\?', ''
         $resolvedPath = $steamRoot.TrimEnd('\') + '\' + $relative.TrimStart('\')
@@ -1776,44 +1876,46 @@ function Get-WipePlanEntryTargets {
                 } else {
                     '无匹配项'
                 }
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePathWildcard' -Kind 'wildcard' `
-                    -Detail $missingDetail)
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePathWildcard' -Kind 'wildcard' `
+                    -Detail $missingDetail))
             } else {
-                foreach ($match in $matches) {
-                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action 'DeletePathWildcard' -Kind 'path' -Detail $detail
+                $unenumerated = (-not $FullPreview) -and ($matches.Count -gt $Limit)
+                $take = if ($FullPreview) { $matches } else { @($matches | Select-Object -First $Limit) }
+                foreach ($match in $take) {
+                    [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action 'DeletePathWildcard' -Kind 'path' -Detail $detail))
                 }
             }
         } else {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePath' -Kind 'path' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $resolvedPath -Action 'DeletePath' -Kind 'path' -Detail $detail))
         }
         $total = [int]$items.Count
-        return [pscustomobject]@{ Items = @($items); Total = $total }
+        return [pscustomobject]@{ Items = [object[]]$items; Total = $total; Unenumerated = $unenumerated }
     }
     switch ($kind) {
         'path' {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail $detail))
             $total = 1
         }
         'registry' {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'registry' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'registry' -Detail $detail))
             $total = 1
         }
         'registryValue' {
             $valueName = [string]$Entry.ValueName
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryValue' -Kind 'registryValue' `
-                -Detail $detail -ValueName $valueName)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action 'DeleteRegistryValue' -Kind 'registryValue' `
+                -Detail $detail -ValueName $valueName))
             $total = 1
         }
         'service' {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'service' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'service' -Detail $detail))
             $total = 1
         }
         'command' {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail))
             $total = 1
         }
         'dynamic' {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'dynamic' -Detail $detail))
             $total = 1
         }
         'wildcard' {
@@ -1830,40 +1932,39 @@ function Get-WipePlanEntryTargets {
                 } else {
                     '无匹配项'
                 }
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'wildcard' -Detail $missingDetail)
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'wildcard' -Detail $missingDetail))
                 $total = 1
             } else {
-                $total = $wildcardMatches.Count
+                $unenumerated = (-not $FullPreview) -and ($wildcardMatches.Count -gt $Limit)
                 $take = if ($FullPreview) { $wildcardMatches } else { @($wildcardMatches | Select-Object -First $Limit) }
                 foreach ($match in $take) {
-                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action $action -Kind 'path' -Detail $detail
+                    [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$match.FullName) -Action $action -Kind 'path' -Detail $detail))
                 }
+                $total = [int]$items.Count
             }
         }
         'children' {
-            $children = @()
-            $enumError = $null
             $exists = $false
             try { $exists = Test-Path -LiteralPath $path } catch { $exists = $false }
-            if ($exists) {
-                try {
-                    # -ErrorAction Stop：把拒绝访问等枚举失败显式暴露为 [ERROR]，不伪装成“空目录”
-                    $children = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
-                } catch {
-                    $enumError = $_.Exception.Message
-                }
-            }
-            if ($enumError) {
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail "目录枚举失败: $enumError")
-                $total = 1
-            } elseif (-not $exists -or $children.Count -eq 0) {
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail '目录不存在或为空')
+            if (-not $exists) {
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail '目录不存在或为空'))
                 $total = 1
             } else {
-                $total = $children.Count
-                $take = if ($FullPreview) { $children } else { @($children | Select-Object -First $Limit) }
-                foreach ($child in $take) {
-                    $items += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$child.FullName) -Action $action -Kind 'path' -Detail $detail
+                # 提前停止：只读 Limit+1 条，不再把整个目录读进内存
+                $listing = Get-WipeDirectoryListing -Path $path -Limit $Limit -FullPreview:$FullPreview -AllowCache
+                if ($listing.Error) {
+                    # 把拒绝访问等枚举失败显式暴露为 [ERROR]，不伪装成“空目录”
+                    [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail "目录枚举失败: $($listing.Error)"))
+                    $total = 1
+                } elseif ($listing.Items.Count -eq 0) {
+                    [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'path' -Detail '目录不存在或为空'))
+                    $total = 1
+                } else {
+                    foreach ($child in @($listing.Items)) {
+                        [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ([string]$child.FullName) -Action $action -Kind 'path' -Detail $detail))
+                    }
+                    $total = [int]$items.Count
+                    $unenumerated = [bool]$listing.Truncated
                 }
             }
         }
@@ -1886,26 +1987,28 @@ function Get-WipePlanEntryTargets {
                 '.local/share/jupyter', '.config/gh/hosts.yml', '.cache/huggingface/token'
             )
             if ($distros.Count -eq 0) {
-                $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path 'WSL 发行版' -Action 'EnumerateWSL' -Kind 'command' -Detail '注册表未枚举到发行版（只读，不调用 wsl.exe）')
+                [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path 'WSL 发行版' -Action 'EnumerateWSL' -Kind 'command' -Detail '注册表未枚举到发行版（只读，不调用 wsl.exe）'))
                 $total = 1
             } else {
-                $all = @()
+                $all = New-Object System.Collections.Generic.List[object]
                 foreach ($distro in $distros) {
                     foreach ($target in $wslTargets) {
-                        $all += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:~/{1}" -f $distro, $target) -Action 'DeleteWslPath' -Kind 'command' -Detail ''
+                        [void]$all.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:~/{1}" -f $distro, $target) -Action 'DeleteWslPath' -Kind 'command' -Detail ''))
                     }
-                    $all += New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:git-config" -f $distro) -Action 'ClearWslGitConfig' -Kind 'command' -Detail '清理 credential.helper / user.email / user.name'
+                    [void]$all.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path ("{0}:git-config" -f $distro) -Action 'ClearWslGitConfig' -Kind 'command' -Detail '清理 credential.helper / user.email / user.name'))
                 }
-                $total = $all.Count
-                $items = if ($FullPreview) { $all } else { @($all | Select-Object -First $Limit) }
+                $unenumerated = (-not $FullPreview) -and ($all.Count -gt $Limit)
+                $take = if ($FullPreview) { $all } else { @($all | Select-Object -First $Limit) }
+                foreach ($wslEntry in $take) { [void]$items.Add($wslEntry) }
+                $total = if ($unenumerated) { [int]$items.Count } else { [int]$all.Count }
             }
         }
         default {
-            $items = @(New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail)
+            [void]$items.Add((New-WipePlanDescriptor -Module $moduleId -Stage $stage -Path $path -Action $action -Kind 'command' -Detail $detail))
             $total = 1
         }
     }
-    return [pscustomobject]@{ Items = @($items); Total = [int]$total }
+    return [pscustomobject]@{ Items = [object[]]$items; Total = [int]$total; Unenumerated = [bool]$unenumerated }
 }
 
 # 读取目录顶层条目（只读）：名称、类型、大小 / 子目录条目数
@@ -1915,27 +2018,22 @@ function Get-WipePlanChildEntries {
         [int]$Limit = 50,
         [switch]$FullPreview
     )
-    $result = @()
-    $omitted = 0
-    $enumError = $null
-    try {
-        $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
-    } catch {
-        $enumError = $_.Exception.Message
-        return [pscustomobject]@{ Children = @(); Omitted = 0; Error = $enumError }
+    $result = New-Object System.Collections.Generic.List[object]
+    # 提前停止：非 -FullPreview 时只读 Limit+1 条，超出即判定「其余未枚举」
+    $listing = Get-WipeDirectoryListing -Path $Path -Limit $Limit -FullPreview:$FullPreview -AllowCache
+    if ($listing.Error) {
+        return [pscustomobject]@{ Children = @(); Omitted = 0; Truncated = $false; Total = $null; Error = $listing.Error }
     }
-    $index = 0
-    foreach ($child in $children) {
-        if (-not $FullPreview -and $index -ge $Limit) { $omitted++; continue }
-        $index++
+    foreach ($child in @($listing.Items)) {
         $entry = [pscustomobject]@{
-            Name        = [string]$child.Name
-            Path        = [string]$child.FullName
-            Type        = '文件'
-            SizeBytes   = $null
-            EntryCount  = $null
-            Link        = $false
-            Error       = $null
+            Name                 = [string]$child.Name
+            Path                 = [string]$child.FullName
+            Type                 = '文件'
+            SizeBytes            = $null
+            EntryCount           = $null
+            EntryCountTruncated  = $false
+            Link                 = $false
+            Error                = $null
         }
         try {
             if (Test-IsReparsePoint -Item $child) {
@@ -1943,16 +2041,30 @@ function Get-WipePlanChildEntries {
                 $entry.Link = $true
             } elseif ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::Directory)) {
                 $entry.Type = '目录'
-                $entry.EntryCount = @(Get-ChildItem -LiteralPath $child.FullName -Force -ErrorAction Stop).Count
+                # 子目录条目数同样提前停止（不再为了 .Count 把整棵子树读进内存）
+                $sub = Get-WipeDirectoryListing -Path $child.FullName -Limit $Limit -FullPreview:$FullPreview -AllowCache
+                if ($sub.Error) {
+                    $entry.Error = $sub.Error
+                } else {
+                    $entry.EntryCount = [int]$sub.Items.Count
+                    $entry.EntryCountTruncated = [bool]$sub.Truncated
+                }
             } else {
                 $entry.SizeBytes = [long]$child.Length
             }
         } catch {
             $entry.Error = $_.Exception.Message
         }
-        $result += $entry
+        [void]$result.Add($entry)
     }
-    return [pscustomobject]@{ Children = @($result); Omitted = [int]$omitted; Error = $enumError }
+    $total = if ($listing.Truncated) { $null } else { [int]$result.Count }
+    return [pscustomobject]@{
+        Children  = [object[]]$result
+        Omitted   = 0
+        Truncated = [bool]$listing.Truncated
+        Total     = $total
+        Error     = $null
+    }
 }
 
 # 单个目标的只读探测（不删除/不写入/不停服务）
@@ -1960,6 +2072,7 @@ function Get-WipePlanItem {
     param(
         [object]$Descriptor,
         [switch]$ExpandChildren,
+        [switch]$ListChildren,
         [int]$ChildLimit = 50,
         [switch]$FullPreview
     )
@@ -1976,8 +2089,10 @@ function Get-WipePlanItem {
         ValueName        = [string]$Descriptor.ValueName
         SizeBytes        = $null
         EntryCount       = $null
+        EntryCountTruncated = $false
         Children         = @()
         OmittedChildren  = 0
+        ChildrenTruncated = $false
     }
     try {
         switch ($item.Kind) {
@@ -2179,16 +2294,36 @@ function Get-WipePlanItem {
                 }
                 if ($isDirectory) {
                     $item.Type = '目录'
-                    $item.EntryCount = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count
-                    if ($ExpandChildren) {
+                    if ($ListChildren) {
+                        # 只在展开模式下列举子项；条数来自同一份枚举结果，不再额外全量计数
                         $listing = Get-WipePlanChildEntries -Path $full -Limit $ChildLimit -FullPreview:$FullPreview
                         $item.Children = @($listing.Children)
                         $item.OmittedChildren = [int]$listing.Omitted
+                        $item.ChildrenTruncated = [bool]$listing.Truncated
                         if ($listing.Error) {
                             $item.Status = 'error'
                             $item.Marker = '[ERROR]'
                             $item.Detail = "目录枚举失败: $($listing.Error)"
+                        } elseif ($null -ne $listing.Total) {
+                            $item.EntryCount = [int]$listing.Total
+                        } else {
+                            $item.EntryCount = [int]$item.Children.Count
+                            $item.EntryCountTruncated = $true
                         }
+                    } elseif ($ExpandChildren) {
+                        # 只给顶层条目数（同样提前停止），用于「目录（N 项）」这类元信息
+                        $listing = Get-WipeDirectoryListing -Path $full -Limit $ChildLimit -FullPreview:$FullPreview -AllowCache
+                        if ($listing.Error) {
+                            $item.Status = 'error'
+                            $item.Marker = '[ERROR]'
+                            $item.Detail = "目录枚举失败: $($listing.Error)"
+                        } else {
+                            $item.EntryCount = [int]$listing.Items.Count
+                            $item.EntryCountTruncated = [bool]$listing.Truncated
+                        }
+                    } else {
+                        # -Yes / -NonInteractive 汇总模式：不展开、不计子目录条目数（内容未展开）
+                        $item.EntryCount = $null
                     }
                 } else {
                     $item.Type = '文件'
@@ -2211,48 +2346,64 @@ function Get-WipePlanItem {
 }
 
 # 构建完整计划（纯只读）：按模块顺序、目录顺序枚举，不改变实际删除路径或顺序
+# 口径：Total = 计划项（受 -PreviewLimit 提前停止影响时是下限），Expanded = 已展开并探测的项，
+#       Omitted = Total - Expanded，Unenumerated = 存在「其余未枚举」的目录条目
 function Get-WipePlan {
     param(
         [object[]]$Modules = @(),
         [int]$PreviewLimit = 50,
-        [switch]$FullPreview
+        [switch]$FullPreview,
+        [switch]$ExpandChildren
     )
     if ($PreviewLimit -lt 1) { $PreviewLimit = 1 }
+    # 记录本次计划实际使用的枚举上限：DryRun/TestMode 的模块枚举按同一上限复用缓存
+    $script:PlanEnumLimit = $PreviewLimit
     $expandModules = @('M07', 'M19')
-    $moduleRows = @()
-    $allItems = @()
+    $moduleRows = New-Object System.Collections.Generic.List[object]
+    $allItems = New-Object System.Collections.Generic.List[object]
     foreach ($module in @($Modules)) {
         if (-not $module) { continue }
         $moduleId = [string]$module.Id
         $entries = @()
         if ($script:WipePlanCatalog.Contains($moduleId)) { $entries = @($script:WipePlanCatalog[$moduleId]) }
         $total = 0
-        $items = @()
+        $unenumerated = $false
+        $items = New-Object System.Collections.Generic.List[object]
         foreach ($entry in $entries) {
             $expanded = Get-WipePlanEntryTargets -Module $module -Entry $entry -Limit $PreviewLimit -FullPreview:$FullPreview
             $total += [int]$expanded.Total
+            if ($expanded.Unenumerated) { $unenumerated = $true }
+            $expandThis = $ExpandChildren
+            $listThis = $ExpandChildren -and ($expandModules -contains $moduleId)
             foreach ($descriptor in @($expanded.Items)) {
                 if (-not $FullPreview -and $items.Count -ge $PreviewLimit) { break }
-                $items += Get-WipePlanItem -Descriptor $descriptor `
-                    -ExpandChildren:($expandModules -contains $moduleId) -ChildLimit $PreviewLimit -FullPreview:$FullPreview
+                [void]$items.Add((Get-WipePlanItem -Descriptor $descriptor `
+                    -ExpandChildren:$expandThis -ListChildren:$listThis -ChildLimit $PreviewLimit -FullPreview:$FullPreview))
             }
         }
         $row = [pscustomobject]@{
-            Id      = $moduleId
-            Name    = [string]$module.Name
-            Total   = [int]$total
-            Omitted = [int][math]::Max(0, $total - $items.Count)
-            Items   = @($items)
-            Counts  = (Get-WipePlanSummary -Items $items)
+            Id           = $moduleId
+            Name         = [string]$module.Name
+            Total        = [int]$total
+            Expanded     = [int]$items.Count
+            Omitted      = [int][math]::Max(0, $total - $items.Count)
+            Unenumerated = [bool]$unenumerated
+            Items        = [object[]]$items
+            Counts       = (Get-WipePlanSummary -Items ([object[]]$items))
         }
-        $moduleRows += $row
-        $allItems += @($items)
+        [void]$moduleRows.Add($row)
+        foreach ($item in $items) { [void]$allItems.Add($item) }
     }
+    $script:PlanGenerationCount++
+    $moduleArray = [object[]]$moduleRows
     return [pscustomobject]@{
-        Modules = @($moduleRows)
-        Items   = @($allItems)
-        Total   = [int](($moduleRows | Measure-Object -Property Total -Sum).Sum)
-        Counts  = (Get-WipePlanSummary -Items $allItems)
+        Modules      = $moduleArray
+        Items        = [object[]]$allItems
+        Total        = [int](($moduleArray | Measure-Object -Property Total -Sum).Sum)
+        Expanded     = [int]$allItems.Count
+        Omitted      = [int][math]::Max(0, [int](($moduleArray | Measure-Object -Property Total -Sum).Sum) - $allItems.Count)
+        Unenumerated = [bool](@($moduleArray | Where-Object { $_.Unenumerated }).Count -gt 0)
+        Counts       = (Get-WipePlanSummary -Items ([object[]]$allItems))
     }
 }
 
@@ -2320,7 +2471,13 @@ function Format-WipePlanTargetLine {
     } elseif ([string]$Item.Type -eq '文件' -and $null -ne $Item.SizeBytes) {
         $metaParts += (Format-WipePlanSize -Bytes ([long]$Item.SizeBytes))
     } elseif ([string]$Item.Type -eq '目录' -and $null -ne $Item.EntryCount) {
-        $metaParts += ('顶层 {0} 项' -f $Item.EntryCount)
+        if ($Item.EntryCountTruncated) {
+            $metaParts += ('顶层 ≥{0} 项（其余未枚举）' -f $Item.EntryCount)
+        } else {
+            $metaParts += ('顶层 {0} 项' -f $Item.EntryCount)
+        }
+    } elseif ([string]$Item.Type -eq '目录') {
+        $metaParts += '内容未展开'
     }
     if ($Item.Detail) {
         $detailText = if ($FullPreview) { [string]$Item.Detail } else { Protect-WipeText -Text ([string]$Item.Detail) }
@@ -2343,7 +2500,10 @@ function Format-WipePlanChildLine {
     $metaParts = @()
     if ($Child.Link) { $metaParts += '不跟随' }
     elseif ([string]$Child.Type -eq '文件' -and $null -ne $Child.SizeBytes) { $metaParts += (Format-WipePlanSize -Bytes ([long]$Child.SizeBytes)) }
-    elseif ([string]$Child.Type -eq '目录' -and $null -ne $Child.EntryCount) { $metaParts += ('{0} 项' -f $Child.EntryCount) }
+    elseif ([string]$Child.Type -eq '目录' -and $null -ne $Child.EntryCount) {
+        if ($Child.EntryCountTruncated) { $metaParts += ('≥{0} 项（其余未枚举）' -f $Child.EntryCount) }
+        else { $metaParts += ('{0} 项' -f $Child.EntryCount) }
+    }
     if ($Child.Error) { $metaParts += (Protect-WipeText -Text ([string]$Child.Error)) }
     $meta = if ($metaParts.Count -gt 0) { '（' + ($metaParts -join '；') + '）' } else { '' }
     return ('{0}{1}  {2}{3}' -f $marker, $Child.Type, $nameText, $meta)
@@ -2360,10 +2520,13 @@ function Format-WipePlanPreview {
     if (-not $Plan) { return @() }
     $lines = New-Object System.Collections.Generic.List[string]
     $counts = $Plan.Counts
+    $planLabel = if ($Plan.Unenumerated) { '至少 {0} 项' -f $Plan.Total } else { '{0} 项' -f $Plan.Total }
     $lines.Add('')
     $lines.Add('========== 确认页：本次将处理的内容（按模块）==========')
-    $lines.Add(('  合计 {0} 项：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
-        $Plan.Total, $counts.Directories, $counts.Files, $counts.Links, $counts.Registries, $counts.Services, $counts.Commands))
+    $lines.Add(('  计划：{0} / 已展开 {1} 项 / {2}' -f $planLabel, $Plan.Expanded, `
+        $(if ($Plan.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $Plan.Omitted })))
+    $lines.Add(('  按已展开 {0} 项统计：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
+        $Plan.Expanded, $counts.Directories, $counts.Files, $counts.Links, $counts.Registries, $counts.Services, $counts.Commands))
     $lines.Add('  标记：[PLAN] 计划处理  [LINK] 仅删链接本身  [SCOPE] 作用域外  [PROTECT] 受保护  [ADMIN] 需管理员  [MISSING] 不存在  [ERROR] 枚举失败')
     if ($FullPreview) {
         $lines.Add('  ⚠️ -FullPreview：显示原始路径（含用户名 / 机器名），请勿外发或截图分享')
@@ -2373,16 +2536,18 @@ function Format-WipePlanPreview {
     foreach ($module in @($Plan.Modules)) {
         $lines.Add('')
         $moduleCounts = $module.Counts
-        $omittedText = if ($module.Omitted -gt 0) { ('，其余 {0} 项未展开' -f $module.Omitted) } else { '' }
+        $moduleLabel = if ($module.Unenumerated) { '至少 {0} 项' -f $module.Total } else { '{0} 项' -f $module.Total }
+        $moduleTail = if ($module.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $module.Omitted }
         if ($Compact) {
-            $lines.Add(('[{0}] {1}：{2} 项目标{3}' -f $module.Id, $module.Name, $module.Total, $omittedText))
-            $lines.Add(('      类型：目录 {0} · 文件 {1} · 链接 {2} · 注册表 {3} · 服务 {4} · 命令/动态 {5}' -f `
-                $moduleCounts.Directories, $moduleCounts.Files, $moduleCounts.Links, $moduleCounts.Registries, $moduleCounts.Services, $moduleCounts.Commands))
-            $lines.Add(('      状态（按已展开项）：可处理 {0} · 缺失 {1} · 需管理员 {2} · 作用域外 {3} · 受保护 {4} · 失败 {5}' -f `
-                $moduleCounts.WouldDelete, $moduleCounts.Missing, $moduleCounts.RequiresAdmin, $moduleCounts.ScopeExcluded, $moduleCounts.Protect, $moduleCounts.Error))
+            $lines.Add(('[{0}] {1}：计划：{2} / 已展开 {3} 项 / {4}' -f $module.Id, $module.Name, $moduleLabel, $module.Expanded, $moduleTail))
+            $lines.Add(('      类型（按已展开 {0} 项）：目录 {1} · 文件 {2} · 链接 {3} · 注册表 {4} · 服务 {5} · 命令/动态 {6}' -f `
+                $module.Expanded, $moduleCounts.Directories, $moduleCounts.Files, $moduleCounts.Links, $moduleCounts.Registries, $moduleCounts.Services, $moduleCounts.Commands))
+            $lines.Add(('      状态（按已展开 {0} 项）：可处理 {1} · 缺失 {2} · 需管理员 {3} · 作用域外 {4} · 受保护 {5} · 失败 {6}' -f `
+                $module.Expanded, $moduleCounts.WouldDelete, $moduleCounts.Missing, $moduleCounts.RequiresAdmin, $moduleCounts.ScopeExcluded, $moduleCounts.Protect, $moduleCounts.Error))
+            $lines.Add('      内容未展开：只显示计划路径与条数（加 -FullPreview 可展开逐项明细）')
             continue
         }
-        $lines.Add(('[{0}] {1}（{2} 项目标{3}）' -f $module.Id, $module.Name, $module.Total, $omittedText))
+        $lines.Add(('[{0}] {1}（计划：{2} / 已展开 {3} 项 / {4}）' -f $module.Id, $module.Name, $moduleLabel, $module.Expanded, $moduleTail))
         $budget = if ($FullPreview) { [int]::MaxValue } else { [math]::Max(1, $PreviewLimit) }
         $used = 0
         $printedTargets = 0
@@ -2400,9 +2565,14 @@ function Format-WipePlanPreview {
                     $used++
                     $shown++
                 }
-                $hiddenChildren = ($childEntries.Count - $shown) + [int]$item.OmittedChildren
-                if ($hiddenChildren -gt 0 -and $used -lt $budget) {
-                    $lines.Add(('      … 其余 {0} 项，使用 -FullPreview 查看' -f $hiddenChildren))
+                if ($item.ChildrenTruncated) {
+                    # 提前停止：剩余条目没有被枚举，不能给出精确条数
+                    $lines.Add('      … 其余未枚举（-FullPreview 完整枚举）')
+                } else {
+                    $hiddenChildren = ($childEntries.Count - $shown) + [int]$item.OmittedChildren
+                    if ($hiddenChildren -gt 0 -and $used -lt $budget) {
+                        $lines.Add(('      … 其余 {0} 项，使用 -FullPreview 查看' -f $hiddenChildren))
+                    }
                 }
             }
         }
@@ -2416,8 +2586,9 @@ function Format-WipePlanPreview {
         if ($extraPrinted -gt 0) {
             $lines.Add(('  ↑ 以上 {0} 项位于截断区，但属于失败/需管理员项，已强制显示' -f $extraPrinted))
         }
-        $remainingTargets = [int][math]::Max(0, [int]$module.Total - $printedTargets - $extraPrinted)
-        if ($remainingTargets -gt 0) {
+        $remainingTargets = [int][math]::Max(0, [int]$module.Expanded - $printedTargets - $extraPrinted)
+        if ($module.Omitted -gt 0) { $remainingTargets += [int]$module.Omitted }
+        if ($remainingTargets -gt 0 -or $module.Unenumerated) {
             $hiddenError = @($hiddenItems | Where-Object { $_.Marker -eq '[ERROR]' }).Count
             $hiddenScope = @($hiddenItems | Where-Object { $_.Marker -eq '[SCOPE]' }).Count
             $hiddenAdmin = @($hiddenItems | Where-Object { $_.Marker -eq '[ADMIN]' }).Count
@@ -2434,26 +2605,33 @@ function Format-WipePlanPreview {
             if ($module.Omitted -gt 0) {
                 $statusNote += ('；另有 {0} 项未做存在性检查' -f $module.Omitted)
             }
-            $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看{1}' -f $remainingTargets, $statusNote))
+            if ($module.Unenumerated) {
+                $lines.Add(('  其余未枚举：本模块存在只读 Limit 提前停止的目录（已展开 {0} 项），-FullPreview 可完整枚举{1}' -f $module.Expanded, $statusNote))
+            } else {
+                $lines.Add(('  其余 {0} 项，使用 -FullPreview 查看{1}' -f $remainingTargets, $statusNote))
+            }
         }
     }
     $lines.Add('')
-    $lines.Add(('  预览统计（按已展开项）：可处理 {0} · 缺失 {1} · 需管理员 {2} · 作用域外 {3} · 受保护 {4} · 失败 {5}' -f `
-        $counts.WouldDelete, $counts.Missing, $counts.RequiresAdmin, $counts.ScopeExcluded, $counts.Protect, $counts.Error))
-    $lines.Add(('  文件合计 {0}（不含未展开项）' -f (Format-WipePlanSize -Bytes $counts.FileBytes)))
+    $lines.Add(('  预览统计（按已展开 {0} 项）：可处理 {1} · 缺失 {2} · 需管理员 {3} · 作用域外 {4} · 受保护 {5} · 失败 {6}' -f `
+        $Plan.Expanded, $counts.WouldDelete, $counts.Missing, $counts.RequiresAdmin, $counts.ScopeExcluded, $counts.Protect, $counts.Error))
+    $lines.Add(('  文件合计 {0}（不含未展开/未枚举项）' -f (Format-WipePlanSize -Bytes $counts.FileBytes)))
     return @($lines)
 }
 
 # 打印确认页并返回计划对象（只读；可被 Invoke-WipeMain 与测试调用）
+# 计划只生成一次：结果缓存到 $script:LastPlan，DryRun 汇总/报告复用同一对象
 function Show-WipeConfirmationPreview {
     [CmdletBinding()]
     param(
         [object[]]$Modules = @(),
         [int]$PreviewLimit = 50,
         [switch]$FullPreview,
-        [switch]$Compact
+        [switch]$Compact,
+        [switch]$ExpandChildren = $true
     )
-    $plan = Get-WipePlan -Modules $Modules -PreviewLimit $PreviewLimit -FullPreview:$FullPreview
+    $plan = Get-WipePlan -Modules $Modules -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -ExpandChildren:$ExpandChildren
+    $script:LastPlan = $plan
     $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit $PreviewLimit -FullPreview:$FullPreview -Compact:$Compact
     foreach ($line in @($lines)) { Write-Host $line }
     return $plan
@@ -2919,7 +3097,9 @@ function Stop-ServiceTracked {
             Write-Log "  已停止服务: $name"
         } catch {
             Write-Log "  [WARN] 停止服务失败: $name - $($_.Exception.Message)" -Level "Warning"
-            Add-ErrorItem -Stage $Stage -Message "停止服务 $name 失败: $($_.Exception.Message)"
+            # 只记录上下文，不在这里计 Failed：是否真的失败由调用方的 Test-ServiceStopped 统一判定，
+            # 避免「停止抛错 + 仍未停止」被计两次
+            Add-ErrorItem -Stage $Stage -Message "停止服务 $name 失败: $($_.Exception.Message)" -NoCount
         }
     }
     return $snapshots
@@ -2967,7 +3147,8 @@ function Invoke-M01Temp {
     $tempPaths = @("$env:TEMP", "$env:LOCALAPPDATA\Microsoft\Windows\INetCache") | Sort-Object -Unique
     foreach ($tp in $tempPaths) {
         if ($tp -and (Test-Path -LiteralPath $tp)) {
-            Get-ChildItem -LiteralPath $tp -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            # DryRun/TestMode 复用确认页的同一份枚举（提前停止）；真实运行完整枚举
+            Get-WipeModuleChildItem -Path $tp -Force | ForEach-Object {
                 Remove-PathSafe -Path $_.FullName -Stage "M01 Temp"
             }
         }
@@ -3342,7 +3523,7 @@ function Invoke-M14DbTools {
     # Navicat
     Stop-ProcessAndWait -ProcessNames @("navicat", "navicat15", "navicat16", "navicat17") -TimeoutSeconds 8 | Out-Null
     @("HKCU:\Software\PremiumSoft\NaviCat", "HKCU:\Software\PremiumSoft\NavicatPremium", "HKCU:\Software\PremiumSoft\Navicat") | ForEach-Object { Remove-RegistryKey -Path $_ -Stage "M14 Navicat" }
-    Get-ChildItem -LiteralPath "$env:APPDATA\PremiumSoft" -ErrorAction SilentlyContinue | ForEach-Object { Remove-PathSafe -Path $_.FullName -Stage "M14 Navicat" }
+    Get-WipeModuleChildItem -Path "$env:APPDATA\PremiumSoft" | ForEach-Object { Remove-PathSafe -Path $_.FullName -Stage "M14 Navicat" }
     # DBeaver
     Stop-ProcessAndWait -ProcessNames @("dbeaver") -TimeoutSeconds 8 | Out-Null
     @(
@@ -3375,7 +3556,7 @@ function Invoke-M15Remote {
     # OpenSSH
     $sshDir = "$env:USERPROFILE\.ssh"
     if (Test-Path -LiteralPath $sshDir) {
-        Get-ChildItem -LiteralPath $sshDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-WipeModuleChildItem -Path $sshDir -Force | ForEach-Object {
             Remove-PathSafe -Path $_.FullName -Stage "M15 SSH"
         }
     }
@@ -4671,14 +4852,16 @@ function Invoke-WipeMain {
         Write-Host ""
 
         # ---------- 确认页：逐项列出将被删除的内容（只读；不删除/不写注册表/不停服务） ----------
-        # 交互式默认展开；-Yes / -NonInteractive / -TestMode / -DryRun 只打印按模块汇总，
+        # 交互式默认展开；-Yes / -NonInteractive / -TestMode / -DryRun 只打印按模块汇总（内容未展开），
         # 加 -FullPreview 可强制展开。预览失败只告警，绝不阻断后续流程。
+        # 计划只生成一次：结果存入 $script:LastPlan，DryRun 汇总/报告复用同一份数字。
         $previewExpanded = (-not ($script:DryRun -or $script:TestMode -or $script:Options.AutoConfirm -or $script:Options.NonInteractive)) -or $script:FullPreview
         try {
-            $previewPlan = Show-WipeConfirmationPreview -Modules $selectedModules -PreviewLimit $script:PreviewLimit `
-                -FullPreview:$script:FullPreview -Compact:(-not $previewExpanded)
+            # 计划对象存入 $script:LastPlan（DryRun 汇总复用），此处不再保留局部副本
+            Show-WipeConfirmationPreview -Modules $selectedModules -PreviewLimit $script:PreviewLimit `
+                -FullPreview:$script:FullPreview -Compact:(-not $previewExpanded) -ExpandChildren:$previewExpanded | Out-Null
             if ($script:DryRun) {
-                Write-Host "  以上为静态计划；DryRun 随后仍会只读枚举并输出实际目标汇总" -ForegroundColor DarkGray
+                Write-Host "  以上为静态计划（预览口径）；DryRun 随后只读枚举的目标汇总见下方，两者口径分别标注" -ForegroundColor DarkGray
             }
         } catch {
             Write-Log "[WARN] 确认页预览生成失败（继续执行，不影响清理逻辑）: $($_.Exception.Message)" -Level "Warning"
@@ -4754,11 +4937,26 @@ function Invoke-WipeMain {
 
         # ---------- 可选擦除步骤（DryRun 目标归到 OPT，避免记到最后一个模块） ----------
         $script:CurrentModule = 'OPT'
+        $optStart = Get-Date
+        $beforeOptDeleted = $script:Stats.Deleted
+        $beforeOptPlanned = $script:Stats.Planned
+        $beforeOptFailed = $script:Stats.Failed
+        $beforeOptSkipped = $script:Stats.Skipped
         if ($script:Options.SecureErase) {
             Invoke-SecureErase | Out-Null
         }
         if ($script:Options.IncludeVss) {
             Invoke-VolumeShadowCleanup | Out-Null
+        }
+        # 可选步骤同样进汇总表：否则 cipher / vssadmin 的删除与失败在表里“消失”
+        if ($script:Options.SecureErase -or $script:Options.IncludeVss) {
+            $script:ModuleStats['OPT'] = @{
+                Deleted = $script:Stats.Deleted - $beforeOptDeleted
+                Planned = $script:Stats.Planned - $beforeOptPlanned
+                Failed  = $script:Stats.Failed - $beforeOptFailed
+                Skipped = $script:Stats.Skipped - $beforeOptSkipped
+                Seconds = [math]::Round(((Get-Date) - $optStart).TotalSeconds, 1)
+            }
         }
 
         # ---------- 收尾步骤：事件日志必须在所有模块与可选擦除之后 ----------
@@ -4787,10 +4985,22 @@ function Invoke-WipeMain {
         }
 
         # ---------- DryRun：按模块聚合 + 脱敏样例 + 报告导出 ----------
+        # 口径分两行标注，不混用两套数字：
+        #   计划（预览口径，来自缓存的一次性计划） vs 实际只读枚举（模块口径，复用同一份枚举结果）
         if ($script:DryRun) {
             $planSummary = Get-DryRunSummary -Targets $script:DryRunTargets
+            $planned = $script:LastPlan
             Write-Host ""
-            Write-Host ("📋 DryRun 目标汇总（共 {0} 项；控制台按模块聚合，明细见报告）" -f $planSummary.Total) -ForegroundColor Cyan
+            if ($planned) {
+                $planTotalText = if ($planned.Unenumerated) { '至少 {0} 项' -f $planned.Total } else { '{0} 项' -f $planned.Total }
+                Write-Host ("📋 计划（预览口径）：{0} / 已展开 {1} 项 / {2}" -f $planTotalText, $planned.Expanded, `
+                    $(if ($planned.Unenumerated) { '其余未枚举' } else { '未展开 {0} 项' -f $planned.Omitted })) -ForegroundColor Cyan
+                if (-not $script:FullPreview) {
+                    Write-Host "   预览按 -PreviewLimit 提前停止枚举；需要完整递归请加 -FullPreview" -ForegroundColor DarkGray
+                }
+            }
+            Write-Host ("📋 实际只读枚举（模块口径，共 {0} 项；控制台按模块聚合，明细见报告）" -f $planSummary.Total) -ForegroundColor Cyan
+            $rows = @()
             if ($planSummary.Total -gt 0) {
                 $rows = @(Get-DryRunModuleSummary -Targets $script:DryRunTargets -Modules $selectedModules -FullReport:$script:DryRunFullReport)
                 $rows | Format-Table Id, Total, WouldDelete, Skipped, RequiresAdmin, ScopeExcluded -AutoSize | Out-Host
@@ -4808,12 +5018,13 @@ function Invoke-WipeMain {
             } else {
                 Write-Host "   当前作用域未枚举到任何目标" -ForegroundColor White
             }
-            Write-Host ("📊 DryRun 汇总：would-delete {0} | skipped {1} | requires-admin {2} | scope-excluded {3}" -f `
+            Write-Host ("📊 实际只读枚举汇总：would-delete {0} | skipped {1} | requires-admin {2} | scope-excluded {3}" -f `
                 $planSummary.WouldDelete, $planSummary.Skipped, $planSummary.RequiresAdmin, $planSummary.ScopeExcluded) -ForegroundColor Cyan
             if ($script:ReportPath) {
                 try {
                     $reportFile = Export-WipeDryRunReport -Path $script:ReportPath -Targets $script:DryRunTargets `
-                        -Modules $selectedModules -FullReport:$script:DryRunFullReport -MaxTargets $script:DryRunMaxTargets
+                        -Modules $selectedModules -FullReport:$script:DryRunFullReport -MaxTargets $script:DryRunMaxTargets `
+                        -Summary $planSummary -ModuleRows $rows
                     Write-Host "📄 计划报告已导出: $reportFile" -ForegroundColor Green
                     if ($script:DryRunFullReport) {
                         Write-Host "   注意：报告含原始个人数据（用户名/机器名/绝对路径），请勿外发" -ForegroundColor Red
@@ -4847,7 +5058,7 @@ function Invoke-WipeMain {
         Write-Host ""
         Write-Host "📊 执行统计：" -ForegroundColor Cyan
         if ($script:DryRun) {
-            Write-Host ("   would-delete: {0}  失败: {1}  跳过/排除: {2}  （DryRun 未实际删除）" -f `
+            Write-Host ("   实际只读枚举 would-delete: {0}  失败: {1}  跳过/排除: {2}  （DryRun 未实际删除）" -f `
                 $planSummary.WouldDelete, $script:Stats.Failed, ($planSummary.Skipped + $planSummary.ScopeExcluded)) -ForegroundColor White
         } elseif ($script:TestMode) {
             Write-Host "   计划删除: $($script:Stats.Planned)  失败: $($script:Stats.Failed)  跳过: $($script:Stats.Skipped)  （测试模式，实际删除 0）" -ForegroundColor White
@@ -4869,13 +5080,14 @@ function Invoke-WipeMain {
                     }
                 }
             }
-            # 收尾的事件日志（M20.8）单独一行
-            if ($script:ModuleStats.ContainsKey('M20.8')) {
-                $s = $script:ModuleStats['M20.8']
+            # 收尾的事件日志（M20.8）与可选擦除（OPT）各单独一行，避免从汇总表里消失
+            foreach ($extraId in @('M20.8', 'OPT')) {
+                if (-not $script:ModuleStats.ContainsKey($extraId)) { continue }
+                $s = $script:ModuleStats[$extraId]
                 if ($script:TestMode) {
-                    $moduleRows += [PSCustomObject]@{ 模块 = 'M20.8'; 计划 = $s.Planned; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
+                    $moduleRows += [PSCustomObject]@{ 模块 = $extraId; 计划 = $s.Planned; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
                 } else {
-                    $moduleRows += [PSCustomObject]@{ 模块 = 'M20.8'; 删除 = $s.Deleted; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
+                    $moduleRows += [PSCustomObject]@{ 模块 = $extraId; 删除 = $s.Deleted; 失败 = $s.Failed; 跳过 = $s.Skipped; 耗时s = $s.Seconds }
                 }
             }
             $moduleRows | Format-Table -AutoSize | Out-Host
