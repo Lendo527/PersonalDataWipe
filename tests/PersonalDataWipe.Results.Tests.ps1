@@ -186,7 +186,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\a.tmp' -Stage 'M01 Temp' | Should -BeTrue
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows.Count | Should -Be 1
         $rows[0].Status | Should -Be 'deleted'
         $rows[0].Unit | Should -Be 'path'
@@ -201,7 +201,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\missing.tmp' -Stage 'M01 Temp' | Should -BeFalse
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'not-found'
         $rows[0].ErrorCode | Should -Be 'not-found'
     }
@@ -212,7 +212,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'D:\Other\secret.txt' -Stage 'M01 Temp' | Should -BeFalse
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'out-of-scope'
         $rows[0].ErrorCode | Should -Be 'scope-excluded'
     }
@@ -224,7 +224,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\wipe.log' -Stage 'M01 Temp' | Should -BeFalse
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'protected'
         $rows[0].ErrorCode | Should -Be 'protected'
         $script:Stats.Deleted | Should -Be 0
@@ -237,7 +237,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\locked.tmp' -Stage 'M01 Temp' | Should -BeFalse
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'failed'
         $rows[0].ErrorCode | Should -Be 'in-use'
         $script:Stats.Failed | Should -Be 1
@@ -245,7 +245,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
     It 'skipped：空路径' {
         Remove-PathSafe -Path '   ' -Stage 'M01 Temp' | Should -BeFalse
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'skipped'
         $rows[0].ErrorCode | Should -Be 'empty-path'
     }
@@ -257,7 +257,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\planned.tmp' -Stage 'M01 Temp' | Should -BeTrue
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'planned'
         $script:Stats.Deleted | Should -Be 0
         $script:Stats.Planned | Should -Be 1
@@ -266,25 +266,25 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
     It '注册表键：deleted / not-found / out-of-scope 都有状态' {
         Mock Test-Path { $true }
         Remove-RegistryKey -Path 'HKCU:\Software\Microsoft\Test' -Stage 'M03 Office'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'deleted'
         $rows[0].Unit | Should -Be 'registry-key'
 
         Reset-WipeResultTargets
         Mock Test-Path { $false }
         Remove-RegistryKey -Path 'HKCU:\Software\Microsoft\Missing' -Stage 'M03 Office'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'not-found'
 
         Reset-WipeResultTargets
         Remove-RegistryKey -Path 'HKU:\S-1-5-21-9999-8888-7777-1002\Software\OtherUser' -Stage 'M03 Office'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'out-of-scope'
     }
 
     It '通配符：非法模式 / 无匹配 / 匹配项分别有状态' {
         Remove-PathWildcard -Pattern 'invalid*pattern\sub' -Stage 'M16 Steam'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'failed'
         $rows[0].Unit | Should -Be 'wildcard'
 
@@ -294,7 +294,7 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
         Mock Test-Path { $true }
         Mock Get-ChildItem { @() }
         Remove-PathWildcard -Pattern 'C:\Users\tester\AppData\ssfn*' -Stage 'M16 Steam'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'not-found'
         $rows[0].Reason | Should -Be 'no-match'
     }
@@ -306,12 +306,12 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
 
         $snapshots = @(Stop-ServiceTracked -Names @('TokenBroker') -Stage 'M20.5 Reg')
         $snapshots.Count | Should -Be 1
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         @($rows | Where-Object { $_.Unit -eq 'service' -and $_.Status -eq 'deleted' }).Count | Should -Be 1
 
         Reset-WipeResultTargets
         Restore-ServiceState -Snapshots $snapshots -Stage 'M20.5 Reg'
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $rows[0].Status | Should -Be 'deleted'
         $rows[0].Reason | Should -Be 'restored'
     }
@@ -414,11 +414,11 @@ Describe 'DryRun：结果只含 planned 与只读观测状态' {
 
         $rows = @(Get-WipeResultRowsFromPlanTargets -Targets $script:DryRunTargets)
         $rows.Count | Should -Be 6
-        ($rows | Where-Object { $_.Status -eq 'planned' }).Count | Should -Be 1
-        ($rows | Where-Object { $_.Status -eq 'not-found' }).Count | Should -Be 1
-        ($rows | Where-Object { $_.Status -eq 'protected' }).Count | Should -Be 1
-        ($rows | Where-Object { $_.Status -eq 'out-of-scope' }).Count | Should -Be 2
-        ($rows | Where-Object { $_.Status -eq 'skipped' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'planned' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'not-found' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'protected' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'out-of-scope' }).Count | Should -Be 2
+        @($rows | Where-Object { $_.Status -eq 'skipped' }).Count | Should -Be 1
         # DryRun 绝不产生实际删除状态
         @($rows | Where-Object { $_.Status -in @('deleted', 'failed') }).Count | Should -Be 0
         foreach ($row in $rows) { $row.TargetId | Should -Match '^[0-9a-f]{12}$' }
@@ -426,7 +426,7 @@ Describe 'DryRun：结果只含 planned 与只读观测状态' {
 
     It 'DryRun 下 Add-WipeTargetResult 不写入实际结果（由计划目标推导）' {
         Add-WipeTargetResult -Path 'C:\Users\tester\x.tmp' -Unit 'path' -Status 'deleted' -Module 'M01' | Should -BeNullOrEmpty
-        (ConvertTo-WipeResultArray $script:ResultTargets).Count | Should -Be 0
+        @(ConvertTo-WipeResultArray $script:ResultTargets).Count | Should -Be 0
     }
 }
 
@@ -459,7 +459,7 @@ Describe '结果与计数一致、删除顺序不变' {
         Remove-PathSafe -Path 'C:\Users\tester\missing.tmp' -Stage 'M01 Temp' | Out-Null
         Remove-PathSafe -Path '' -Stage 'M01 Temp' | Out-Null
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         @($rows | Where-Object { $_.Status -eq 'deleted' }).Count | Should -Be $script:Stats.Deleted
         @($rows | Where-Object { $_.Status -eq 'failed' }).Count | Should -Be $script:Stats.Failed
         $skippedBucket = @($rows | Where-Object { $_.Status -in @('skipped', 'not-found', 'protected', 'out-of-scope') }).Count
@@ -478,7 +478,7 @@ Describe '结果与计数一致、删除顺序不变' {
 
         Invoke-M03Traces
 
-        $rows = ConvertTo-WipeResultArray $script:ResultTargets
+        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         $pathRows = @($rows | Where-Object { $_.Unit -eq 'path' })
         $pathRows.Count | Should -Be $script:RealDeleteOrder.Count
         (($pathRows | ForEach-Object { $_.Path }) -join '|') | Should -Be ($script:RealDeleteOrder -join '|')

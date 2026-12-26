@@ -2546,6 +2546,8 @@ function Write-WipeResultsFile {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if ($MaxTargets -le 0) { $MaxTargets = 5000 }
     $rows = if ($null -ne $Rows) { ConvertTo-WipeResultArray $Rows } else { ConvertTo-WipeResultArray $script:ResultTargets }
+    # Windows PowerShell 5.1 下函数返回单元素数组会被展开成标量，这里强制收敛为数组
+    $rows = @($rows)
     $summary = Get-WipeResultSummary -Rows $rows
     $moduleIds = @($Modules | Where-Object { $_ -and $_.Id } | ForEach-Object { [string]$_.Id })
     $scopeTable = [ordered]@{
@@ -6974,7 +6976,7 @@ function Invoke-WipeMain {
         if ($script:DryRun) {
             $resultRows = @(Get-WipeResultRowsFromPlanTargets -Targets $script:DryRunTargets)
         } else {
-            $resultRows = ConvertTo-WipeResultArray $script:ResultTargets
+            $resultRows = @(ConvertTo-WipeResultArray $script:ResultTargets)
         }
         $writtenResultPath = $null
         try {
