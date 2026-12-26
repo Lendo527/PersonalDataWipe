@@ -55,6 +55,7 @@ BeforeAll {
     function Reset-WipeStats {
         $script:Stats = @{ Deleted = 0; Planned = 0; Failed = 0; Skipped = 0; ProcessesKilled = 0; LinksSkipped = 0 }
         $script:ErrorRecords = @()
+        $script:ResultTargets = @()
         $script:OpCounter = 0
         $script:AllowedPathRoots = $script:UserRoots
         $script:DisabledMachineRoots = $script:MachineRoots
@@ -280,7 +281,8 @@ Describe 'junction / 符号链接处理' {
         $script:Stats.Failed | Should -Be 1
         Should -Invoke Remove-TreeSafe -Times 0 -Exactly
         Should -Invoke Remove-LinkOnly -Times 0 -Exactly
-        ($script:ErrorRecords[-1].Message -match '祖先路径包含 junction') | Should -BeTrue
+        # 目标级失败以结果行承载明细（Errors[] 只留非目标错误）
+        @($script:ResultTargets | Where-Object { $_.Status -eq 'failed' -and $_.ErrorCode -eq 'ancestor-junction' }).Count | Should -Be 1
     }
 }
 
@@ -392,7 +394,7 @@ Describe '退出码与统计口径' {
         $code | Should -Be $Expected
     }
 
-    It '非法路径计 Failed 并写入错误记录' {
+    It '非法路径计 Failed 并写入逐目标结果' {
         Reset-WipeStats
         $script:TestMode = $false
         Mock Remove-Item { }
@@ -400,7 +402,7 @@ Describe '退出码与统计口径' {
         $result = Remove-PathSafe -Path '.\config' -Stage 'unit'
         $result | Should -BeFalse
         $script:Stats.Failed | Should -Be 1
-        $script:ErrorRecords.Count | Should -Be 1
+        @($script:ResultTargets | Where-Object { $_.Status -eq 'failed' -and $_.ErrorCode -eq 'path-invalid' }).Count | Should -Be 1
         Should -Invoke Remove-Item -Times 0 -Exactly
     }
 
@@ -1223,7 +1225,7 @@ Describe '退出码契约（异常 / 非交互 / 部分失败）' {
         Reset-WipeStats
         $savedMap = $script:ModuleMap
         try {
-            $script:ModuleMap = @{ 'M01' = { $script:Stats.Failed++ } }
+            $script:ModuleMap = @{ 'M01' = { Add-ErrorItem -Stage 'M01' -Message 'simulated failure' } }
             Mock Register-EngineEvent { }
             Mock Register-ObjectEvent { }
             $code = Start-PersonalDataWipe -DryRun -Modules M01 -NonInteractive

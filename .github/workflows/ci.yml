@@ -128,6 +128,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sentinelFile = Join-Path $env:TEMP ('pdw-smoke-sentinel-{0}.txt' -f [guid]::NewGuid().ToString('N'))
           Set-Content -LiteralPath $sentinelFile -Value 'personal-data-do-not-delete'
+          # 保证 -MaxScanEntries 1 必有可截断的目录内容（至少 2 个 TEMP 子项）
+          Set-Content -LiteralPath (Join-Path $env:TEMP 'pdw-smoke-scan-a.txt') -Value 'scan-a'
+          Set-Content -LiteralPath (Join-Path $env:TEMP 'pdw-smoke-scan-b.txt') -Value 'scan-b'
           $regKey = 'HKCU:\Software\PersonalDataWipeSmoke'
           New-Item -Path $regKey -Force | Out-Null
           New-ItemProperty -Path $regKey -Name 'Sentinel' -Value 'keep' -PropertyType String -Force | Out-Null
@@ -157,6 +160,58 @@ jobs:
           $expectedVersion = (Select-String -Path ./VERSION -Pattern '^\s*\S+:\s*(\d+\.\d+\.\d+)\s*$' |
             Select-Object -First 1).Matches[0].Groups[1].Value
           if ($report.Version -ne $expectedVersion) { throw "DryRun 报告版本 $($report.Version) 与 VERSION ($expectedVersion) 不一致" }
+
+          # v2.9.0：-DryRun + -ReportPath 时，results 文件写到同目录 <报告名>.results.json
+          $resultsPath = [IO.Path]::ChangeExtension($reportPath, '.results.json')
+          if (-not (Test-Path -LiteralPath $resultsPath)) { throw "DryRun 未生成 results 文件: $resultsPath" }
+          $results = Get-Content -LiteralPath $resultsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($results.SchemaVersion -ne 'personaldatawipe.results/v1') { throw "results SchemaVersion 异常: $($results.SchemaVersion)" }
+          if ($results.Version -ne $expectedVersion) { throw "results Version $($results.Version) 与 VERSION 不一致" }
+          if ($results.PlanHash -notmatch '^[0-9a-f]{16}$') { throw "results PlanHash 格式异常: $($results.PlanHash)" }
+          if ($results.PlanHashTruncated -ne $false -or $results.PlanHashComparable -ne $true) {
+            throw '默认 DryRun 不应标记 PlanHash 截断（PlanHashTruncated=false / Comparable=true）'
+          }
+          if ([int]$results.Unenumerated -ne 0) { throw "默认 DryRun Unenumerated 应为 0，实际 $($results.Unenumerated)" }
+          $dryTargets = @($results.Targets)
+          if ($dryTargets.Count -lt 1) { throw 'DryRun results 缺少 Targets' }
+          if (-not $results.Truncated -and $dryTargets.Count -ne [int]$results.Summary.Total) {
+            throw "results Targets 数 $($dryTargets.Count) 与 Summary.Total $($results.Summary.Total) 不一致"
+          }
+          foreach ($target in $dryTargets) {
+            if ($target.Status -in @('deleted', 'failed', 'blocked')) { throw "DryRun 出现禁止状态: $($target.Status)" }
+            if ([string]::IsNullOrWhiteSpace([string]$target.Stage)) { throw "DryRun 目标缺少 Stage: $($target.TargetId)" }
+            if ($target.TargetId -notmatch '^[0-9a-f]{12}$') { throw "TargetId 格式异常: $($target.TargetId)" }
+            if ($target.PlanHash -ne $results.PlanHash) { throw "目标 PlanHash 与文件不一致: $($target.TargetId)" }
+          }
+          if ([int]$results.LegacyStats.Failed -ne [int]$results.Summary.Failed) {
+            throw "LegacyStats.Failed $($results.LegacyStats.Failed) 与 Summary.Failed $($results.Summary.Failed) 不一致"
+          }
+          if ([int]$results.Summary.Failed -ne 0) { throw "DryRun 不应有失败明细: $($results.Summary.Failed)" }
+
+          # 显式 -MaxScanEntries 截断：必须标记不可对账，并写 Unenumerated
+          $scanResults = Join-Path $env:TEMP ('pdw-smoke-scan-{0}.results.json' -f [guid]::NewGuid().ToString('N'))
+          $null = & .\PersonalDataWipe.ps1 -DryRun -NonInteractive -Yes -Modules M01 -PreviewLimit 1 -MaxScanEntries 1 -ResultPath $scanResults *>&1
+          $scanCode = $LASTEXITCODE
+          if ($scanCode -ne 0) { throw "-MaxScanEntries DryRun 退出码 $scanCode，期望 0" }
+          $scan = Get-Content -LiteralPath $scanResults -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($scan.PlanHashTruncated -ne $true) { throw '-MaxScanEntries 未标记 PlanHashTruncated=true' }
+          if ($scan.PlanHashComparable -ne $false) { throw '-MaxScanEntries 未标记 PlanHashComparable=false' }
+          if ([int]$scan.Unenumerated -lt 1) { throw '-MaxScanEntries 截断未写 Unenumerated' }
+
+          # DryRun 默认不落盘 results：不再产生新的 *.results.json
+          $logDirResultsBefore = @()
+          if (Test-Path -LiteralPath $logDir) {
+            $logDirResultsBefore = @(Get-ChildItem -LiteralPath $logDir -Filter '*.results.json' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          }
+          $null = & .\PersonalDataWipe.ps1 -DryRun -NonInteractive -Yes -Modules M01 *>&1
+          $dryNoPathCode = $LASTEXITCODE
+          if ($dryNoPathCode -ne 0) { throw "无路径 DryRun 退出码 $dryNoPathCode，期望 0" }
+          $logDirResultsAfter = @()
+          if (Test-Path -LiteralPath $logDir) {
+            $logDirResultsAfter = @(Get-ChildItem -LiteralPath $logDir -Filter '*.results.json' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          }
+          $newResults = @($logDirResultsAfter | Where-Object { $logDirResultsBefore -notcontains $_ })
+          if ($newResults.Count -gt 0) { throw "DryRun 默认不应落盘 results，但发现: $($newResults -join ', ')" }
 
           $logsAfter = @()
           if (Test-Path -LiteralPath $logDir) {
@@ -263,12 +318,17 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 生成并校验 SHA256SUMS.txt
+      - name: 校验仓库内 SHA256SUMS.txt（必须与构建一致）
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum PersonalDataWipe.ps1 README.md VERSION LICENSE > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          if [ ! -f SHA256SUMS.txt ]; then
+            echo '[FAIL] 仓库缺少 SHA256SUMS.txt'
+            exit 1
+          fi
+          sha256sum PersonalDataWipe.ps1 README.md VERSION LICENSE > SHA256SUMS.generated.txt
+          cat SHA256SUMS.generated.txt
+          diff -u SHA256SUMS.txt SHA256SUMS.generated.txt
           sha256sum -c SHA256SUMS.txt
 
       - name: 上传校验和

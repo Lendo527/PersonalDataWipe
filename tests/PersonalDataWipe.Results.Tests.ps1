@@ -54,6 +54,10 @@ BeforeAll {
         $script:DryRun = $false
         $script:DryRunFullReport = $false
         $script:DryRunMaxTargets = 5000
+        $script:MaxScanEntries = 0
+        $script:ScanTruncated = $false
+        $script:ScanUnenumerated = 0
+        $script:ProcessBlocked = $false
         $script:CurrentModule = 'M01'
         $script:CurrentUserSid = 'S-1-5-21-1111-2222-3333-1001'
         $script:IsAdministrator = $false
@@ -299,21 +303,21 @@ Describe '状态覆盖：成功 / 跳过 / 失败 / 受保护 / 作用域外 / �
         $rows[0].Reason | Should -Be 'no-match'
     }
 
-    It '服务停止 / 恢复有 status（不改变服务实际状态）' {
+    It '服务停止 / 恢复只记一条目标（Action=service），状态不漂移' {
         Mock Get-Service { [pscustomobject]@{ Name = 'TokenBroker'; Status = 'Running'; StartType = 'Automatic' } }
         Mock Stop-Service { }
         Mock Start-Service { }
 
         $snapshots = @(Stop-ServiceTracked -Names @('TokenBroker') -Stage 'M20.5 Reg')
         $snapshots.Count | Should -Be 1
-        $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
-        @($rows | Where-Object { $_.Unit -eq 'service' -and $_.Status -eq 'deleted' }).Count | Should -Be 1
+        @(ConvertTo-WipeResultArray $script:ResultTargets).Count | Should -Be 0
 
-        Reset-WipeResultTargets
         Restore-ServiceState -Snapshots $snapshots -Stage 'M20.5 Reg'
         $rows = @(ConvertTo-WipeResultArray $script:ResultTargets)
+        $rows.Count | Should -Be 1
         $rows[0].Status | Should -Be 'deleted'
-        $rows[0].Reason | Should -Be 'restored'
+        $rows[0].Action | Should -Be 'service'
+        $rows[0].Reason | Should -Be 'service-stopped-then-restored'
     }
 }
 
@@ -373,14 +377,53 @@ Describe '结果文件：schema、默认脱敏、-FullReport' {
         @($json.Targets)[0].Path | Should -Be 'C:\Users\tester\AppData\Local\Temp\secret.txt'
     }
 
-    It '-MaxReportTargets 截断明细但汇总仍按全量' {
+    It '-MaxReportTargets 截断明细时优先保留失败行，只截断 deleted' {
         $path = Join-Path $TestDrive 'wipe.truncated.json'
-        Write-WipeResultsFile -Path $path -Rows (ConvertTo-WipeResultArray $script:ResultTargets) -Modules $script:Modules -MaxTargets 2 | Out-Null
+        Write-WipeResultsFile -Path $path -Rows (ConvertTo-WipeResultArray $script:ResultTargets) -Modules $script:Modules -MaxTargets 1 | Out-Null
         $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        # 非 deleted 行共 2 条（failed / not-found）全部保留；预算已用尽，deleted 全被省略
         @($json.Targets).Count | Should -Be 2
+        @($json.Targets | Where-Object { $_.Status -eq 'failed' }).Count | Should -Be 1
         $json.Truncated | Should -BeTrue
         $json.Omitted | Should -Be 1
+        $json.OmittedByStatus.deleted | Should -Be 1
+        $json.OmittedByModule.M01 | Should -Be 1
         $json.Summary.Total | Should -Be 3
+    }
+
+    It '-MaxReportTargets 0 表示不限，不产生截断' {
+        $path = Join-Path $TestDrive 'wipe.unlimited.json'
+        Write-WipeResultsFile -Path $path -Rows (ConvertTo-WipeResultArray $script:ResultTargets) -Modules $script:Modules -MaxTargets 0 | Out-Null
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        @($json.Targets).Count | Should -Be 3
+        $json.Truncated | Should -BeFalse
+        $json.Omitted | Should -Be 0
+    }
+
+    It 'Summary / LegacyStats / 退出码同源；非目标错误进入 Errors[]' {
+        Add-ErrorItem -Stage 'M20.5 Reg' -Message 'module context failure'
+        $path = Join-Path $TestDrive 'wipe.consistent.json'
+        Write-WipeResultsFile -Path $path -Rows (ConvertTo-WipeResultArray $script:ResultTargets) -Modules $script:Modules | Out-Null
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        # 1 条 failed 行 + 1 条非目标错误 = 2
+        $json.Summary.TargetFailed | Should -Be 1
+        $json.Summary.Errors | Should -Be 1
+        $json.Summary.Failed | Should -Be 2
+        $json.LegacyStats.Failed | Should -Be $json.Summary.Failed
+        @($json.Errors).Count | Should -Be 1
+        (Get-WipeExitCode -Failed $json.LegacyStats.Failed) | Should -Be 2
+    }
+
+    It '扫描截断时 PlanHashTruncated=true / PlanHashComparable=false 并写 Unenumerated' {
+        $script:ScanTruncated = $true
+        $script:ScanUnenumerated = 3
+        $path = Join-Path $TestDrive 'wipe.scantrunc.json'
+        Write-WipeResultsFile -Path $path -Rows (ConvertTo-WipeResultArray $script:ResultTargets) -Modules $script:Modules | Out-Null
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $json.PlanHash | Should -Match '^[0-9a-f]{16}$'
+        $json.PlanHashTruncated | Should -BeTrue
+        $json.PlanHashComparable | Should -BeFalse
+        $json.Unenumerated | Should -Be 3
     }
 
     It '凭据类目标不写 Target 原文（占位）' {
@@ -417,11 +460,38 @@ Describe 'DryRun：结果只含 planned 与只读观测状态' {
         @($rows | Where-Object { $_.Status -eq 'planned' }).Count | Should -Be 1
         @($rows | Where-Object { $_.Status -eq 'not-found' }).Count | Should -Be 1
         @($rows | Where-Object { $_.Status -eq 'protected' }).Count | Should -Be 1
-        @($rows | Where-Object { $_.Status -eq 'out-of-scope' }).Count | Should -Be 2
-        @($rows | Where-Object { $_.Status -eq 'skipped' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'out-of-scope' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.Status -eq 'skipped' }).Count | Should -Be 2
+        $adminRow = @($rows | Where-Object { $_.Path -eq 'NgcSvc' })[0]
+        $adminRow.ErrorCode | Should -Be 'requires-admin'
         # DryRun 绝不产生实际删除状态
-        @($rows | Where-Object { $_.Status -in @('deleted', 'failed') }).Count | Should -Be 0
+        @($rows | Where-Object { $_.Status -in @('deleted', 'failed', 'blocked') }).Count | Should -Be 0
         foreach ($row in $rows) { $row.TargetId | Should -Match '^[0-9a-f]{12}$' }
+    }
+
+    It '计划目标带 Stage：显式 Stage 优先，缺省回落到模块 ID' {
+        Add-DryRunTarget -Target 'C:\Users\tester\AppData\Local\Temp\a.tmp' -Action 'DeletePath' -Status 'would-delete' -Stage 'M01 Temp'
+        Add-DryRunTarget -Target 'C:\Users\tester\AppData\Local\Temp\b.tmp' -Action 'DeletePath' -Status 'would-delete'
+        $rows = @(Get-WipeResultRowsFromPlanTargets -Targets $script:DryRunTargets)
+        $rows[0].Stage | Should -Be 'M01 Temp'
+        $rows[1].Stage | Should -Be 'M01'
+    }
+
+    It '-PreviewLimit 1 下 DryRun 仍完整枚举，PlanHashComparable=true' {
+        $script:PreviewLimit = 1
+        $script:MaxScanEntries = 0
+        foreach ($i in 1..3) {
+            Add-DryRunTarget -Target ("C:\Users\tester\AppData\Local\Temp\{0}.tmp" -f $i) -Action 'DeletePath' -Status 'would-delete' -Stage 'M01 Temp'
+        }
+        $rows = @(Get-WipeResultRowsFromPlanTargets -Targets $script:DryRunTargets)
+        $rows.Count | Should -Be 3
+        $path = Join-Path $TestDrive 'wipe.previewlimit.json'
+        Write-WipeResultsFile -Path $path -Rows $rows -Modules @([pscustomobject]@{ Id = 'M01'; Name = '临时文件' }) | Out-Null
+        $json = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $json.PlanHashComparable | Should -BeTrue
+        $json.PlanHashTruncated | Should -BeFalse
+        $json.Unenumerated | Should -Be 0
+        @($json.Targets).Count | Should -Be 3
     }
 
     It 'DryRun 下 Add-WipeTargetResult 不写入实际结果（由计划目标推导）' {

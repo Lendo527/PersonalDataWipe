@@ -294,23 +294,42 @@ Describe '确认页计划枚举：-PreviewLimit / -FullPreview / 脱敏' {
         Add-FakePlanItem -Path $script:SshDir -Kind Directory -Children $children
     }
 
-    It '-PreviewLimit 提前停止枚举，并按「至少 N 项 / 已展开 M 项 / 其余未枚举」输出' {
+    It '-PreviewLimit 只限制显示，默认完整枚举（Total 为全量，Unenumerated=false）' {
         $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
         $moduleRow = @($plan.Modules)[0]
         $moduleRow.Items.Count | Should -Be 5
         $moduleRow.Expanded | Should -Be 5
-        $moduleRow.Unenumerated | Should -BeTrue
+        $moduleRow.Unenumerated | Should -BeFalse
         $moduleRow.Total | Should -BeGreaterThan $moduleRow.Expanded
-        $plan.Unenumerated | Should -BeTrue
+        $moduleRow.Omitted | Should -Be ($moduleRow.Total - $moduleRow.Expanded)
+        $plan.Unenumerated | Should -BeFalse
         $plan.Expanded | Should -Be 5
 
         $lines = Format-WipePlanPreview -Plan $plan -PreviewLimit 5
         $text = ($lines -join "`n")
-        $text | Should -Match '至少 \d+ 项'
-        $text | Should -Match '已展开 5 项'
-        $text | Should -Match '其余未枚举'
-        # 目标行不超过 5 条（其余条目只因预算被折叠）
+        $text | Should -Match '计划：\d+ 项 / 已展开 5 项'
+        $text | Should -Match '其余 \d+ 项'
+        # 目标行不超过 5 条（其余条目只因显示预算被折叠）
         @($lines | Where-Object { $_ -match '^  \[(PLAN|LINK|SCOPE|PROTECT|ADMIN|MISSING|ERROR)\]' }).Count | Should -Be 5
+    }
+
+    It '-PreviewLimit 1 也不截断枚举，计划仍可完整对账' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 1
+        $moduleRow = @($plan.Modules)[0]
+        $moduleRow.Expanded | Should -Be 1
+        $moduleRow.Unenumerated | Should -BeFalse
+        $moduleRow.Total | Should -BeGreaterThan 50
+        $plan.Unenumerated | Should -BeFalse
+    }
+
+    It '-MaxScanEntries 才真正截断扫描，并标记 Unenumerated' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 20 -MaxScanEntries 5
+        $moduleRow = @($plan.Modules)[0]
+        $moduleRow.Unenumerated | Should -BeTrue
+        $moduleRow.Total | Should -BeGreaterOrEqual 5
+        $plan.Unenumerated | Should -BeTrue
+        $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 20) -join "`n"
+        $text | Should -Match '其余未枚举'
     }
 
     It '-FullPreview 完整枚举（不再有未枚举项）且显示原始路径' {
@@ -1018,19 +1037,27 @@ Describe '预览枚举成本与输出口径（v2.5.0）' {
         } -ParameterFilter { [string]$LiteralPath -eq $script:BigDir }
     }
 
-    It '大目录按上限提前停止：不会把 5000 条全部枚举' {
+    It '默认完整枚举：-PreviewLimit 只折叠显示，不截断扫描' {
         $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 50
         $moduleRow = @($plan.Modules)[0]
 
         $moduleRow.Expanded | Should -Be 50
+        $moduleRow.Unenumerated | Should -BeFalse
+        $script:EnumProduced | Should -Be $script:BigCount
+        @($plan.Items).Count | Should -Be 50
+    }
+
+    It '-MaxScanEntries 才提前停止扫描，并标记未枚举' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 50 -MaxScanEntries 50
+        $moduleRow = @($plan.Modules)[0]
+
         $moduleRow.Unenumerated | Should -BeTrue
-        # -First 51 满足后停止上游：产生的条目数远小于全量
         $script:EnumProduced | Should -BeLessOrEqual 60
         $script:EnumProduced | Should -BeGreaterThan 0
         @($plan.Items).Count | Should -Be 50
     }
 
-    It '-FullPreview 才做完整枚举' {
+    It '-FullPreview 完整显示（枚举本身默认就是全量）' {
         $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 50 -FullPreview
         $moduleRow = @($plan.Modules)[0]
 
@@ -1051,12 +1078,12 @@ Describe '预览枚举成本与输出口径（v2.5.0）' {
 
         # 模块侧（M15 的 ~/.ssh 循环）复用缓存：不再调用 Get-ChildItem
         $children = @(Get-WipeModuleChildItem -Path $script:BigDir)
-        $children.Count | Should -Be 5
+        $children.Count | Should -Be $script:BigCount
         $script:BigEnumCalls | Should -Be 1
         Should -Invoke Get-ChildItem -Times 1 -Exactly -ParameterFilter { [string]$LiteralPath -eq $script:BigDir }
         # 删除顺序仍是枚举顺序
         $children[0].FullName | Should -Be (Join-PlanPath $script:BigDir 'key00001')
-        $children[4].FullName | Should -Be (Join-PlanPath $script:BigDir 'key00005')
+        $children[$script:BigCount - 1].FullName | Should -Be (Join-PlanPath $script:BigDir ("key{0:D5}" -f $script:BigCount))
     }
 
     It 'Show-WipeConfirmationPreview 缓存计划对象，DryRun 汇总复用同一份数字' {
@@ -1353,8 +1380,8 @@ Describe '确认页 2.0：R/V 交互与脱敏（v2.6.0）' {
         $text | Should -Match '对账：本页列出 5 项目标，未列出的 15 项也会一并删除'
     }
 
-    It '目录提前停止时标 [未枚举]' {
-        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5
+    It '目录被 -MaxScanEntries 截断时标 [未枚举]' {
+        $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 5 -MaxScanEntries 5
         $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 5) -join "`n"
         $text | Should -Match '\[未枚举\]'
         $text | Should -Match '其余未枚举'

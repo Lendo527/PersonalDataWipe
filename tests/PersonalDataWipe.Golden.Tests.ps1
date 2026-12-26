@@ -172,6 +172,7 @@ BeforeAll {
     function Reset-GoldenState {
         $script:Stats = @{ Deleted = 0; Planned = 0; Failed = 0; Skipped = 0; ProcessesKilled = 0; LinksSkipped = 0 }
         $script:ErrorRecords = @()
+        $script:ResultTargets = @()
         $script:ModuleStats = @{}
         $script:OpCounter = 0
         $script:AllowedPathRoots = $script:UserRoots
@@ -189,6 +190,10 @@ BeforeAll {
         $script:LastPlan = $null
         $script:PlanGenerationCount = 0
         $script:PlanEnumLimit = 0
+        $script:MaxScanEntries = 0
+        $script:ScanTruncated = $false
+        $script:ScanUnenumerated = 0
+        $script:ProcessBlocked = $false
         $script:CurrentModule = $null
         $script:CurrentUserSid = 'S-1-5-21-1111-2222-3333-1001'
         $script:IsAdministrator = $false
@@ -778,7 +783,7 @@ Describe 'Remove-PathWildcard 行为：有匹配 / 无匹配 / 枚举失败 / �
         $script:Stats.Failed | Should -Be 1
         $script:Stats.Skipped | Should -Be 0
         $script:ErrorRecords.Count | Should -Be 1
-        $script:ErrorRecords[0].Message | Should -Match '通配符枚举失败'
+        $script:ErrorRecords[0].Message | Should -Match '拒绝访问'
         $script:DryRunTargets[$script:DryRunTargets.Count - 1].Detail | Should -Be 'enumeration-failed'
     }
 
@@ -838,7 +843,7 @@ Describe '删除重试：首次失败第二次成功 / 超过重试次数' {
         $script:Attempt | Should -Be 3
         $script:Stats.Deleted | Should -Be 0
         $script:Stats.Failed | Should -Be 1
-        $script:ErrorRecords[0].Message | Should -Match '删除失败'
+        @($script:ResultTargets | Where-Object { $_.Status -eq 'failed' -and $_.Unit -eq 'path' }).Count | Should -Be 1
     }
 }
 
@@ -914,14 +919,15 @@ Describe '进程终止：kill / 超时 / 拒绝退出' {
         $script:Stats.Failed | Should -Be 0
     }
 
-    It '等待超时返回 false 并写入错误记录' {
+    It '等待超时返回 false，记 blocked 并触发 fail-closed' {
         Mock Get-Process { param($Name) [pscustomobject]@{ Name = $Name } }
         Mock Stop-Process { param($Name, $Force) }
 
         $result = Stop-ProcessAndWait -ProcessNames @('stubborn') -TimeoutSeconds 0 -PollIntervalMs 1
         $result | Should -BeFalse
         $script:Stats.Failed | Should -Be 1
-        $script:ErrorRecords.Count | Should -Be 1
+        $script:ProcessBlocked | Should -BeTrue
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'process' -and $_.Status -eq 'blocked' }).Count | Should -Be 1
         Should -Invoke Stop-Process -Times 1 -Exactly
     }
 
@@ -933,6 +939,7 @@ Describe '进程终止：kill / 超时 / 拒绝退出' {
         $result | Should -BeFalse
         $script:Stats.ProcessesKilled | Should -Be 0
         $script:Stats.Failed | Should -Be 1
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'process' -and $_.Status -eq 'blocked' }).Count | Should -Be 1
     }
 
     It '进程未运行时不调用 Stop-Process' {
@@ -965,22 +972,32 @@ Describe '系统服务：快照 / 停止失败 / 按原状态恢复' {
         Restore-ServiceState -Snapshots $snapshots -Stage 'unit'
         Should -Invoke Start-Service -ParameterFilter { $Name -eq 'TokenBroker' } -Times 1 -Exactly
         Should -Invoke Start-Service -ParameterFilter { $Name -eq 'wlidsvc' } -Times 0 -Exactly
+        # 停止 + 恢复只记一条目标（Action=service），不得记两条 deleted
+        $serviceRows = @($script:ResultTargets | Where-Object { $_.Unit -eq 'service' })
+        $serviceRows.Count | Should -Be 2
+        @($serviceRows | Where-Object { $_.Action -eq 'service' }).Count | Should -Be 2
+        @($serviceRows | Where-Object { $_.Status -eq 'deleted' }).Count | Should -Be 1
+        @($serviceRows | Where-Object { $_.Status -eq 'skipped' }).Count | Should -Be 1
     }
 
-    It '停止失败只记上下文不计 Failed（由 Test-ServiceStopped 统一判定），恢复失败计入 Failed' {
+    It '停止失败在恢复阶段记一条 failed（不重复计数），恢复失败同样标 failed' {
         Mock Get-Service { param($Name) [pscustomobject]@{ Name = $Name; Status = 'Running'; StartType = 'Automatic' } }
         Mock Stop-Service { param($Name, $Force) throw 'stop denied' }
         Mock Start-Service { param($Name) throw 'start denied' }
 
         $snapshots = @(Stop-ServiceTracked -Names @('NgcSvc') -Stage 'M20.7 NGC')
-        # 错误记录保留（可审计），但不在停止处重复计数
+        # 停止阶段不落目标行，也不计入 Failed
         $script:Stats.Failed | Should -Be 0
-        @($script:ErrorRecords)[0].Stage | Should -Be 'M20.7 NGC'
+        $snapshots[0].StopOk | Should -BeFalse
         # 最终判定：服务确实仍未停止才计一次失败
         @(Test-ServiceStopped -Names @('NgcSvc')).Count | Should -Be 1
 
         Restore-ServiceState -Snapshots $snapshots -Stage 'M20.7 NGC'
         $script:Stats.Failed | Should -Be 1
+        $serviceRows = @($script:ResultTargets | Where-Object { $_.Unit -eq 'service' })
+        $serviceRows.Count | Should -Be 1
+        $serviceRows[0].Status | Should -Be 'failed'
+        $serviceRows[0].ErrorCode | Should -Be 'service-stop-failed'
     }
 
     It 'Test-ServiceStopped 只报告仍未停止的服务' {
@@ -1028,7 +1045,8 @@ Describe '事件日志收尾：固定日志 / 额外日志 / 失败与上限' {
         Invoke-WipeEventLogCleanup
         $script:Stats.Failed | Should -Be 1
         $script:Stats.Deleted | Should -Be 8
-        ($script:ErrorRecords[0].Message) | Should -Match 'Security'
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'event-log' -and $_.Status -eq 'failed' -and $_.Path -eq 'Security' }).Count | Should -Be 1
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'event-log' -and $_.Status -eq 'deleted' }).Count | Should -Be 8
     }
 
     It '测试模式只计划，不调用 wevtutil' {
@@ -1148,5 +1166,84 @@ Describe 'Appx（M20.4）状态接线' {
         @($script:DryRunTargets | Where-Object { $_.Action -eq 'ResetAppx' }).Count | Should -Be 0
         $script:Stats.Failed | Should -BeGreaterThan 0
         @($script:ErrorRecords | Where-Object { $_.Stage -eq 'M20.4 Appx' }).Count | Should -BeGreaterThan 0
+    }
+}
+
+# v2.9.0：补漏记 / fail-closed / 结果行口径（全部 mock，不执行真实删除）
+Describe '结果行补漏与 fail-closed（v2.9.0）' {
+    BeforeEach {
+        Reset-GoldenState
+        $script:CurrentModule = 'M20'
+    }
+
+    It '进程终止成功 / 未运行都写入 process 结果行' {
+        $script:Options = @{ AllowProcessStop = $true }
+        $script:ProcAlive = $true
+        Mock Get-Process { param($Name) if ($script:ProcAlive) { [pscustomobject]@{ Name = $Name } } }
+        Mock Stop-Process { param($Name, $Force) $script:ProcAlive = $false }
+
+        (Stop-ProcessAndWait -ProcessNames @('notepad') -TimeoutSeconds 1 -PollIntervalMs 1) | Should -BeTrue
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'process' -and $_.Status -eq 'deleted' -and $_.Path -eq 'notepad' }).Count |
+            Should -Be 1
+
+        Mock Get-Process { $null }
+        (Stop-ProcessAndWait -ProcessNames @('ghost') -TimeoutSeconds 1) | Should -BeTrue
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'process' -and $_.Status -eq 'not-found' -and $_.Path -eq 'ghost' }).Count |
+            Should -Be 1
+    }
+
+    It 'blocked fail-closed：进程未退出后 Remove-PathSafe 只记 blocked，不调用删除原语' {
+        $script:ProcessBlocked = $true
+        Mock Remove-TreeSafe { }
+        Mock Test-Path { $true } -ParameterFilter { [string]$LiteralPath -eq 'C:\Users\tester\AppData\Local\Temp\blocked.tmp' }
+        Mock Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::Normal; PSIsContainer = $false } } `
+            -ParameterFilter { [string]$LiteralPath -eq 'C:\Users\tester\AppData\Local\Temp\blocked.tmp' }
+        Mock Get-WipeAncestorReparsePoint { $null }
+
+        $result = Remove-PathSafe -Path 'C:\Users\tester\AppData\Local\Temp\blocked.tmp' -Stage 'unit'
+        $result | Should -BeFalse
+        Should -Invoke Remove-TreeSafe -Times 0 -Exactly
+        @($script:ResultTargets | Where-Object { $_.Status -eq 'blocked' -and $_.ErrorCode -eq 'process-blocked' }).Count |
+            Should -Be 1
+    }
+
+    It '回收站作用域外写 out-of-scope 结果行（不是静默跳过）' {
+        Register-GoldenMocks
+        $script:Options = New-WipeOptions
+        Mock Get-CimInstance { @([pscustomobject]@{ DeviceID = 'D:'; DriveType = 3 }) } `
+            -ParameterFilter { $ClassName -eq 'Win32_LogicalDisk' }
+        $shell = [pscustomobject]@{}
+        $shell | Add-Member -MemberType ScriptMethod -Name Namespace -Value { param($NamespaceId) $null }
+
+        Clear-WipeRecycleBin -Shell $shell
+
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'recycle-bin' -and $_.Status -eq 'out-of-scope' }).Count |
+            Should -Be 1
+    }
+
+    It '剪贴板清空写入 command 结果行' {
+        Register-GoldenMocks
+        Mock Remove-PathSafe { }
+        Mock Set-Clipboard { }
+        $script:TestMode = $false
+        $script:DryRun = $false
+
+        Invoke-M03Traces
+
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'command' -and $_.Path -eq 'Clipboard' -and $_.Status -eq 'deleted' }).Count |
+            Should -Be 1
+    }
+
+    It 'PasswordVault 不可用/空也写入 vault 结果行' {
+        Register-GoldenMocks
+        $script:TestMode = $true
+        $script:DryRun = $false
+        $script:Options = New-WipeOptions -TestModeEnabled $true
+        Mock Get-AppxPackage { @() }
+        Mock Reset-WipeAppxPackage { [pscustomobject]@{ Status = 'skipped'; Message = 'none'; UsedManifest = $null } }
+
+        Invoke-M20MicrosoftUltimate
+
+        @($script:ResultTargets | Where-Object { $_.Unit -eq 'vault' }).Count | Should -Be 1
     }
 }

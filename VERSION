@@ -7,10 +7,35 @@ PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 CI 的 .github/scripts/verify-release.ps1 会校验这 4 项一致（有 tag 时一并校验 tag 名）；
 tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README，不再硬编码版本号。
 
-版本号: 2.8.0
+版本号: 2.9.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.9.0 - 第 4 轮修复 A（结果可信度：枚举解耦 / 截断保护 / 单一计数源）:
+     - 枚举与显示解耦：-PreviewLimit 只限制确认页/控制台显示，不再截断
+       -DryRun / -TestMode 的计划与结果枚举；两者默认完整枚举
+     - 新增 -MaxScanEntries（0=不限）：只有显式设置才限制扫描；一旦截断，
+       结果文件 PlanHashTruncated=true / PlanHashComparable=false，
+       并写 Unenumerated 计数，不再承诺可对账
+     - 结果截断保护：-MaxReportTargets 截断时优先保留 failed / blocked /
+       skipped / protected / out-of-scope / not-found / planned，只截断 deleted；
+       失败行永不截断，写 Omitted 及按模块/状态的省略计数；0 = 不限
+     - 单一计数源：Summary / LegacyStats / 退出码全部由逐目标结果派生；
+       Add-ErrorItem 的非目标错误进入 Errors[]，不再出现「有失败计数、无明细」
+     - 服务「停止+恢复」记一条目标（Action=service），不再记两条 deleted；
+       停/恢复失败标 failed
+     - 补漏记：PasswordVault、剪贴板、IE Identity、进程终止、回收站
+       scope-excluded、cipher、vssadmin、WSL、事件日志均有结果行；
+       DryRun/TestMode 与真实运行口径一致
+     - 进程未退出 fail-closed：同模块后续删除标 blocked 并跳过，下一模块恢复
+     - DryRun 结果行带 Stage；DryRun 默认不落盘 results 文件，只有显式
+       -ResultPath 或 -ReportPath（同目录 <报告名>.results.json）才写
+     - CI：smoke 增加 results.json 结构与对账断言；校验和改为校验仓库内
+       已提交的 SHA256SUMS.txt
+     - 不改变删除集合、删除顺序与退出码 0/2/3/4 契约
+
 ------------------------------------------------------------------------
 
 2.8.0 - 第 3 轮修复 F（逐目标结构化结果 personaldatawipe.results/v1）:
