@@ -314,6 +314,7 @@ function New-WipeOptions {
         FullReport         = [bool]$FullReport
         MaxReportTargets   = $MaxReportTargets
         PreviewLimit       = $PreviewLimit
+        MaxScanEntries     = $MaxScanEntries
         FullPreview        = [bool]$FullPreview
         ReportPath         = $ReportPath
         ResultPath         = $ResultPath
@@ -1586,10 +1587,23 @@ function Export-WipeDryRunReport {
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if ($null -eq $Targets) { $Targets = [object[]]$script:DryRunTargets }
-    if ($MaxTargets -le 0) { $MaxTargets = 5000 }
+    if ($MaxTargets -lt 0) { $MaxTargets = 0 }
     $total = @($Targets).Count
     if ($null -eq $Summary) { $Summary = Get-DryRunSummary -Targets $Targets }
-    $written = @($Targets | Select-Object -First $MaxTargets)
+    # 0 = 不限；截断时只丢 would-delete（DryRun 的 deleted 等价物），
+    # skipped/requires-admin/scope-excluded 全部保留，避免报告丢掉“为什么没删”。
+    if ($MaxTargets -gt 0 -and $total -gt $MaxTargets) {
+        $nonDelete = @($Targets | Where-Object { [string]$_.Status -ne 'would-delete' })
+        $budget = [math]::Max(0, $MaxTargets - $nonDelete.Count)
+        $kept = New-Object System.Collections.ArrayList
+        foreach ($t in $Targets) {
+            if ([string]$t.Status -ne 'would-delete') { [void]$kept.Add($t) }
+            elseif ($budget -gt 0) { [void]$kept.Add($t); $budget-- }
+        }
+        $written = @($kept.ToArray())
+    } else {
+        $written = @($Targets)
+    }
     $omitted = $total - $written.Count
     $scope = [pscustomobject]@{
         AllUsers           = [bool]$script:Options.AllUsers

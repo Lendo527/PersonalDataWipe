@@ -323,6 +323,8 @@ Describe '确认页计划枚举：-PreviewLimit / -FullPreview / 脱敏' {
     }
 
     It '-MaxScanEntries 才真正截断扫描，并标记 Unenumerated' {
+        # 参数必须一路传到 Initialize-WipeState，否则 DryRun 模块枚举仍会全量
+        (New-WipeOptions -MaxScanEntries 5).MaxScanEntries | Should -Be 5
         $plan = Get-WipePlan -Modules (Get-PlanModule 'M15') -PreviewLimit 20 -MaxScanEntries 5
         $moduleRow = @($plan.Modules)[0]
         $moduleRow.Unenumerated | Should -BeTrue
@@ -330,6 +332,11 @@ Describe '确认页计划枚举：-PreviewLimit / -FullPreview / 脱敏' {
         $plan.Unenumerated | Should -BeTrue
         $text = (Format-WipePlanPreview -Plan $plan -PreviewLimit 20) -join "`n"
         $text | Should -Match '其余未枚举'
+        # 模块侧（DryRun/TestMode）也遵守同一扫描上限
+        $script:DryRun = $true
+        $script:MaxScanEntries = 1
+        @(Get-WipeModuleChildItem -Path $script:SshDir).Count | Should -Be 1
+        $script:MaxScanEntries = 0
     }
 
     It '-FullPreview 完整枚举（不再有未枚举项）且显示原始路径' {
