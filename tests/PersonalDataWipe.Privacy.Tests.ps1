@@ -152,9 +152,11 @@ Describe 'DryRun 隐私：默认脱敏与 -FullReport' {
         { Add-DryRunTarget -Target 'x' -Action 'DeletePath' -Status 'bogus' } | Should -Throw
     }
 
-    It '-FullReport / -MaxReportTargets 仅允许与 -DryRun 组合' {
-        $script:SourceText | Should -Match 'FullReport 仅与 -DryRun 配合'
+    It '-FullReport 的作用域（计划报告 + 结果文件）与 -MaxReportTargets 校验' {
+        # v2.8.0 起 -FullReport 同时作用于 -DryRun 计划报告与 *.results.json，不再限制「仅 -DryRun」
+        $script:SourceText | Should -Match 'FullReport 仅用于 -DryRun 计划报告与'
         $script:SourceText | Should -Match 'MaxReportTargets 必须是'
+        $script:SourceText | Should -Match 'ResultPath 必须是'
     }
 }
 

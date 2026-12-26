@@ -5,8 +5,8 @@
 一个 PowerShell 单文件脚本，内置 21 个清理模块，按"从简单到困难"的顺序统一执行，覆盖系统缓存、浏览器数据、通讯软件、密码管理器、版本控制凭证、开发工具 token、微软账户、DPAPI 主密钥、WSL 发行版等常见个人数据载体。所有操作均有实时进度与**脱敏结构化摘要**（默认不写 transcript，可用 `-Transcript` 显式开启），并内置**测试模式 / DryRun** 供先扫描后删除。
 
 - **作者**: Lendo527
-- **版本**: v2.7.0
-- **发布日期**: 2026-12-24
+- **版本**: v2.8.0
+- **发布日期**: 2026-12-26
 - **适用系统**: Windows 10 / Windows 11
 - **PowerShell**: Windows PowerShell 5.1 与 PowerShell 7 均受支持（CI 双版本矩阵）
 
@@ -19,6 +19,7 @@
 - [参数说明](#参数说明)
 - [确认页预览](#确认页预览v230-引入--v260-确认页-20)
 - [DryRun 计划模式](#dryrun-计划模式)
+- [逐目标结果文件](#逐目标结果文件personaldatawiperesultsv1)
 - [Doctor 只读体检](#doctor-只读体检v270)
 - [模块选择与排除](#模块选择与排除)
 - [21 个清理模块](#21-个清理模块)
@@ -28,6 +29,7 @@
 - [日志位置与脱敏](#日志位置与脱敏)
 - [退出码](#退出码)
 - [注意事项与风险提示](#注意事项与风险提示)
+- [2.8.0 修复摘要](#280-修复摘要)
 - [2.7.0 修复摘要](#270-修复摘要)
 - [2.6.0 修复摘要](#260-修复摘要)
 - [2.5.1 修复摘要](#251-修复摘要)
@@ -98,7 +100,7 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
                        [-SystemWide] [-SecureErase] [-IncludeVss]
                        [-NonInteractive] [-Yes] [-TestMode]
                        [-DryRun] [-Doctor] [-ReportPath <path>] [-FullReport]
-                       [-MaxReportTargets <n>]
+                       [-MaxReportTargets <n>] [-ResultPath <path.json>]
                        [-PreviewLimit <n>] [-FullPreview]
                        [-Modules <id|name,...>] [-Exclude <id|name,...>]
                        [-Transcript] [-NoTranscript] [-LogPath <path>]
@@ -118,8 +120,9 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | `-DryRun` | 计划模式：零破坏性副作用枚举目标，输出模块/动作/状态与汇总；不写 transcript |
 | `-Doctor` | 只读前置体检：8 项环境检查，输出 PASS/WARN/FAIL；不删除/不停服务/不杀进程/不写 transcript，不进入删除流程；可与 `-DryRun` 组合 |
 | `-ReportPath` | 与 `-DryRun` 或 `-Doctor` 配合：按扩展名导出 JSON（`.json`）或文本（其他）报告；默认脱敏 |
-| `-FullReport` | 仅与 `-DryRun` 配合：报告中保留原始路径（用户名/机器名），首行提示含个人数据 |
-| `-MaxReportTargets` | 仅与 `-DryRun` 配合：逐目标明细上限（默认 5000）；超出时报告标记 `Truncated/Omitted` |
+| `-FullReport` | 作用于 `-DryRun` 计划报告与 `*.results.json`：保留原始路径（用户名/机器名），并在文件首部提示含个人数据 |
+| `-MaxReportTargets` | 逐目标明细上限（默认 5000）：同时作用于 DryRun 报告与结果文件；超出时标记 `Truncated/Omitted`，汇总仍按全量 |
+| `-ResultPath` | 逐目标结果文件路径，必须为 `.json`；默认写到与结构化摘要同目录的 `*.results.json`；与 `-Doctor` 组合会以退出码 4 中止 |
 | `-PreviewLimit` | 确认页**枚举与打印**的统一上限（默认 `50`）：达到上限即提前停止枚举，超出部分显示为「其余未枚举」，**不会**先全量读取整个目录 |
 | `-FullPreview` | 解除上限做完整递归枚举，并显示**原始路径**（含用户名/机器名）；默认预览按日志口径脱敏 |
 | `-Modules` | 只执行指定模块，按 ID 或完整名称匹配，逗号分隔或重复传参 |
@@ -135,7 +138,7 @@ v2.0.0 起，默认作用域被收紧为**当前用户**，其余范围必须显
 | | `-TestMode` | `-DryRun` |
 |---|---|---|
 | 破坏性副作用 | 无（仅只读枚举） | 无（仅只读枚举） |
-| 会写入的文件 | 脱敏 `*.summary.json`（用 `-Transcript` 时另有脱敏 `.log`） | 仅 `-ReportPath` 指定的报告 |
+| 会写入的文件 | 脱敏 `*.summary.json` + `*.results.json`（用 `-Transcript` 时另有脱敏 `.log`） | `*.results.json`（仅 planned 状态）+ `-ReportPath` 指定的报告 |
 | 控制台输出 | 兼容的 `[TEST][FOUND]` 明细 | 按模块聚合的目标汇总 + 脱敏样例 |
 | transcript | 默认不生成（`-Transcript` 可开启） | 不生成 |
 | 报告 | 无 | 可用 `-ReportPath` 导出（默认脱敏） |
@@ -248,6 +251,7 @@ v2.6.0 把确认页升级为「影响清单」：每个目标显示**删除单�
 - 状态固定为四种：`would-delete`、`skipped`、`requires-admin`、`scope-excluded`
 - 未提权时，服务/其他用户注册表/事件日志等目标标记为 `requires-admin`，而不是静默消失
 - 复用「确认页」的同一份计划（v2.5.0 起一次运行只生成一次，DryRun/TestMode 的模块枚举复用同一份目录结果）；控制台把「计划（预览口径）」与「实际只读枚举（模块口径）」分两行标注，不混用两套数字
+- v2.8.0 起另写逐目标结果文件（默认 `*.results.json`，或用 `-ResultPath` 指定）：DryRun 下只包含 `planned` 与只读观测状态，**不会出现 `deleted` / `failed`**
 
 ```powershell
 .\PersonalDataWipe.ps1 -DryRun
@@ -293,6 +297,126 @@ M20      1           0       0             1             0
 - `-ReportPath` / `-FullReport` 仅能与 `-DryRun` 一起使用；单独使用会以退出码 `4` 中止
 
 DryRun 的退出码与真实清理一致：枚举过程无错误为 `0`，出现非法路径/枚举失败为 `2`。
+
+---
+
+## 逐目标结果文件（personaldatawipe.results/v1）
+
+v2.8.0 起，每次运行都会写出**逐目标结构化结果**：不只统计「删了多少」，而是记录**每一个实际处理的目标**及其结果、原因与耗时，便于事后核对、附到 Issue 前自查，也为将来的「只重试失败项」提供稳定标识。
+
+```powershell
+# 默认：与结构化摘要同目录的 *.results.json
+.\PersonalDataWipe.ps1 -Modules M01,M07
+
+# 指定路径（必须是 .json）
+.\PersonalDataWipe.ps1 -Modules M01 -ResultPath .\wipe.results.json
+
+# 需要原始路径做人工比对（不要在公网分享）
+.\PersonalDataWipe.ps1 -Modules M07 -FullReport -ResultPath .\wipe.raw.results.json
+
+# 计划模式：结果文件只包含 planned 与只读观测状态
+.\PersonalDataWipe.ps1 -DryRun -ResultPath .\wipe-plan.results.json
+```
+
+### schema
+
+顶层字段：
+
+| 字段 | 说明 |
+|---|---|
+| `Warning` | **第一个键**，等价于「首行提示」：本文件含个人数据位置，请勿外发 |
+| `SchemaVersion` | 固定 `personaldatawipe.results/v1` |
+| `Tool` / `Version` / `GeneratedAt` / `Mode` | 工具名、版本、生成时间、运行模式（`real` / `dry-run` / `test-mode` / `dry-run+test-mode`） |
+| `RunId` | 本次运行标识（时间戳 + 随机 6 位） |
+| `FullReport` | 是否包含原始路径 |
+| `PlanHash` | 计划指纹（见下） |
+| `Scope` | 六个作用域开关（`AllUsers` / `IncludeOtherDrives` / `IncludeRemovable` / `SystemWide` / `SecureErase` / `IncludeVss`） |
+| `Selection.Modules` | 本次选中的模块（按模块表顺序） |
+| `Summary` | 按状态的计数（`Total` / `Deleted` / `Failed` / `Skipped` / `Protected` / `OutOfScope` / `NotFound` / `Planned`） |
+| `LegacyStats` | 兼容原有统计口径（`Deleted` / `Planned` / `Failed` / `Skipped` / `ProcessesKilled` / `LinksSkipped`） |
+| `Truncated` / `Omitted` / `MaxTargets` | 逐目标明细是否被 `-MaxReportTargets` 截断（`Summary` 仍按全量统计） |
+| `Modules` | 按模块聚合的 `Total/Deleted/Failed/Skipped/Planned` |
+| `Targets[]` | 逐目标结果（见下） |
+
+`Targets[]` 每个目标：
+
+| 字段 | 说明 |
+|---|---|
+| `TargetId` | 稳定标识（见下），失败重试/对账只信任它 |
+| `PlanHash` | 本次运行的 PlanHash（同一运行内所有目标相同） |
+| `Stage` | 阶段标签（如 `M20.5 Reg`、`M21 Ubuntu`），与日志 `Stage` 同源 |
+| `Module` | 模块 ID（`M01`…`M21`、`M20.8`、`OPT`） |
+| `Unit` | 删除单位：`path` / `link` / `registry-key` / `registry-value` / `wildcard` / `service` / `process` / `appx` / `event-log` / `wsl` / `wsl-git-config` / `credential` / `vault` / `command` / `recycle-bin` / `secure-erase` / `vss` |
+| `Path` | 目标（默认脱敏；`-FullReport` 才写原始路径）。凭据类目标固定为 `<CREDENTIAL_TARGETS>#N` 占位，不回显 Target 明文 |
+| `Status` | `deleted` / `skipped` / `failed` / `protected` / `out-of-scope` / `not-found` / `planned` |
+| `Reason` | 简短原因（如 `not-found`、`protected-log-or-report`、异常消息） |
+| `ErrorCode` | 固定词表：`in-use` / `access-denied` / `path-invalid` / `ancestor-junction` / `delete-failed` / `link-delete-failed` / `registry-delete-failed` / `enumeration-failed` / `service-failed` / `manifest-unavailable` / `register-failed` / `removal-failed` / `wsl-delete-failed` / `still-exists` / `probe-failed` / `command-failed` / `scope-excluded` / `protected` / `not-found` / `empty-path` |
+| `Bytes` | 单文件目标的字节数（目录/注册表/服务等为 `0`，不做递归统计） |
+| `DurationMs` | 该目标的处理耗时（毫秒） |
+| `Attempt` | 实际尝试次数（删除重试时为 1..3；DryRun 为 `0`） |
+| `Sensitive` | 是否属于已知敏感内容（私钥、浏览器密码库、DPAPI/NGC、Office 激活、凭据等），仅提示性质，不参与删除判定 |
+
+### 状态语义
+
+| Status | 含义 | 计入退出码 2 |
+|---|---|---|
+| `deleted` | 目标已成功处理（删除 / 清空 / 重置；服务类目标表示停止或恢复动作已完成） | 否 |
+| `failed` | 尝试失败或被安全护栏拒绝（非法路径、祖先 junction、进程/服务占用等） | **是** |
+| `skipped` | 明确跳过（空路径、策略跳过等） | 否 |
+| `protected` | 目标是当前日志/报告/结果文件本身，拒绝删除 | 否 |
+| `out-of-scope` | 超出本次作用域（需 `-AllUsers` / `-IncludeOtherDrives` / 管理员） | 否 |
+| `not-found` | 目标不存在（幂等：重复运行视为已满足） | 否 |
+| `planned` | 仅计划模式（DryRun / TestMode） | 否 |
+
+### TargetId 与 PlanHash
+
+- **TargetId = `SHA256("module|unit|normalized_path")` 的前 12 位十六进制**。`module` 大写，`unit` 小写，路径统一分隔符与大小写并去掉尾部反斜杠（`Registry::HKEY_USERS` 归一为 `HKU:`）。同一目标在 DryRun 与真实运行、以及多次运行之间都可重算出同一个 ID；同一次运行内身份完全相同的重复条目追加 `-2` / `-3` 序号，保证文件内唯一。
+- **PlanHash = `SHA256(版本 + 作用域开关 + 选中模块 + 排序后的目标身份)` 的前 16 位**。目标集合、模块选择、作用域开关、脚本版本任一变化都会改变指纹；反之同样的计划会得到同样的指纹（用于「这份结果对不对得上那份计划」的核对）。
+
+示例（节选）：
+
+```json
+{
+  "Warning": "本结果文件已脱敏（用户名/SID/用户目录/机器名），仍会暴露软件与路径结构，请勿外发；核查后请删除。",
+  "SchemaVersion": "personaldatawipe.results/v1",
+  "Version": "2.8.0",
+  "Mode": "real",
+  "PlanHash": "8e91c2f28bafb0c7",
+  "Summary": { "Total": 3, "Deleted": 1, "Failed": 1, "Skipped": 0, "Protected": 0, "OutOfScope": 0, "NotFound": 1, "Planned": 0 },
+  "Targets": [
+    { "TargetId": "3f1c0a9d7b24", "PlanHash": "8e91c2f28bafb0c7", "Stage": "M01 Temp", "Module": "M01", "Unit": "path",
+      "Path": "%USERPROFILE%\\AppData\\Local\\Temp\\a.tmp", "Status": "deleted", "Reason": "deleted", "ErrorCode": "",
+      "Bytes": 1024, "DurationMs": 3, "Attempt": 1, "Sensitive": false },
+    { "TargetId": "9a2b7c4d1e05", "PlanHash": "8e91c2f28bafb0c7", "Stage": "M01 Temp", "Module": "M01", "Unit": "path",
+      "Path": "%USERPROFILE%\\AppData\\Local\\Temp\\b.tmp", "Status": "failed", "Reason": "文件被占用", "ErrorCode": "in-use",
+      "Bytes": 2048, "DurationMs": 1520, "Attempt": 3, "Sensitive": false },
+    { "TargetId": "c7d3e5f10a86", "PlanHash": "8e91c2f28bafb0c7", "Stage": "M01 Temp", "Module": "M01", "Unit": "path",
+      "Path": "%USERPROFILE%\\AppData\\Local\\Temp\\c.tmp", "Status": "not-found", "Reason": "not-found", "ErrorCode": "not-found",
+      "Bytes": 0, "DurationMs": 0, "Attempt": 1, "Sensitive": false }
+  ]
+}
+```
+
+> 示例中的 TargetId 仅示意格式；真实值按上面的算法计算。
+
+### 控制台输出
+
+真实运行与 `-DryRun` 结束前都会打印按模块聚合的结果表，并把失败项（最多 10 条）逐条列出：`TargetId` + 脱敏路径 + 原因 + `ErrorCode`。退出码契约不变：
+
+| 情况 | 退出码 |
+|---|---|
+| 无 `failed`（`protected` / `out-of-scope` / `not-found` / `skipped` 不计失败） | `0` |
+| 存在 `failed` | `2` |
+| 用户取消 / 非交互未确认 | `3` |
+| 参数或前置检查失败 | `4` |
+
+### 隐私边界
+
+- 结果文件默认与日志同口径脱敏：`<USER>` / `<SID>` / `%USERPROFILE%` / `<HOST>`；文件首部 `Warning` 明确「含个人数据位置，请勿外发」。
+- `-FullReport` 才写原始路径（含用户名/机器名），此时首部提示改为「含原始个人数据」；该文件不应上传到任何公开位置。
+- 凭据类目标（`cmdkey` 条目、PasswordVault）只写 `<CREDENTIAL_TARGETS>#N` 占位，**不写凭据 Target 原文**。
+- `Bytes` 只统计单文件大小，不做目录递归；`DurationMs` 是处理耗时，不含计划枚举。
+- `-DryRun` 的结果文件只包含 `planned` 与只读观测状态（`skipped` / `not-found` / `protected` / `out-of-scope`），**绝不会出现 `deleted` / `failed`**。
 
 ---
 
@@ -567,11 +691,14 @@ $env:WIPE_TEST_MODE = '1'      # 环境变量
 
 ## 日志位置与脱敏
 
-默认（不写 transcript）只生成脱敏结构化摘要：
+默认（不写 transcript）只生成脱敏结构化摘要 + 逐目标结果（两者同目录）：
 
 ```
 %ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.summary.json
+%ProgramData%\PersonalDataWipe\Logs\PersonalDataWipe_<yyyyMMdd_HHmmss>.results.json   # v2.8.0 起
 ```
+
+结果文件可用 `-ResultPath <path.json>` 指定位置；它含个人数据位置，默认脱敏，`-FullReport` 才写原始路径。
 
 显式加 `-Transcript` 时，另生成同名 `.log`：
 
@@ -689,6 +816,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\PersonalDataWipe.ps1 -NonI
 - NgcSvc 停止前会保存原状态，删除后按原状态恢复；若原本为停止/禁用，不会被重新启动
 - 覆盖缺口（下一批）：M07 仍删除整个浏览器 `User Data`（含书签）、M15 仍清空整个 `~/.ssh`（含私钥）、M19 仍删除部分整目录；`Prefetch` / `Timeline(ActivitiesCache)` / `InputPersonalization` 尚未纳入（`C:\Windows\Prefetch` 受路径守卫限制），见 VERSION 2.2.0 记录
 - v2.3.0 补充：上述整目录目标已在确认页逐项展开（只读显示），删除粒度本身未改变
+
+---
+
+## 2.8.0 修复摘要
+
+v2.8.0（第 3 轮修复 F）新增 **逐目标结构化结果 `personaldatawipe.results/v1`**：每次运行不仅给计数，还为**每个实际处理的目标**留下 `TargetId` / 状态 / 原因 / 耗时，为对账与「只重试失败项」打基础。删除集合、删除顺序与退出码 `0/2/3/4` 契约不变。
+
+1. **逐目标结果**：每个目标记录 `TargetId` / `PlanHash` / `Stage` / `Module` / `Unit` / `Path` / `Status` / `Reason` / `ErrorCode` / `Bytes` / `DurationMs` / `Attempt` / `Sensitive`。
+2. **稳定 TargetId**：`module|unit|normalized_path` 的 SHA256 前 12 位；重复身份追加 `-2` / `-3`，跨运行可重算。
+3. **PlanHash**：版本 + 作用域开关 + 选中模块 + 排序后的目标身份 的 SHA256 前 16 位；计划变化必然改变指纹。
+4. **全路径接入**：`Remove-PathSafe`、`Remove-RegistryKey`、`Remove-PathWildcard`、`Remove-ItemProperty`（IE Identity）、`Invoke-NativeCommand`（wevtutil / cmdkey / reg / cipher / vssadmin）、服务停止与恢复、Appx 重置、WSL 都有明确状态：成功 / 跳过 / 失败 / 受保护 / 作用域外 / 不存在。
+5. **结果文件**：默认与结构化摘要同目录的 `*.results.json`；新增 `-ResultPath`（必须 `.json`）；首部 `Warning` 提示含个人数据；默认脱敏，`-FullReport` 才写原始路径。
+6. **DryRun**：结果文件只写 `planned` 与只读观测状态，**不产生 `deleted` / `failed`**。
+7. **控制台**：按模块汇总 + 失败项打印 `TargetId` + 脱敏路径 + 原因；退出码仍按 `0/2/3/4` 契约。
+8. **测试与发布**：Pester 覆盖 TargetId 稳定性、PlanHash 变化、状态全覆盖、脱敏与 `-FullReport`、DryRun planned、结果与计数一致、删除路径/顺序不变；版本升至 `2.8.0`，CI 5.1/7 全绿后打 annotated tag `v2.8.0` 并创建 Release。
+
+### 升级注意（2.8.0）
+
+- 新增 `*.results.json`：真实运行会写一个新的结果文件（与 `*.summary.json` 同目录）。它含个人数据位置，默认脱敏，仍请勿外发。
+- `-FullReport` 语义扩展：不再限制「仅 `-DryRun`」，现在同时作用于 DryRun 计划报告与结果文件；`-Doctor` 与 `-FullReport` / `-ResultPath` 组合仍以退出码 `4` 中止。
+- 新增 `-ResultPath` 必须是 `.json`，否则退出码 `4`；相对路径会先归一为绝对路径。
+- 结果文件的 `Summary` 是从逐目标记录推导的状态计数，`LegacyStats` 保留旧的 `Stats` 口径，便于对照；两者在纯路径/注册表场景下应当一致。
+- 删除范围、删除顺序、`*.summary.json` 结构均未改变。
 
 ---
 

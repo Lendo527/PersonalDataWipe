@@ -7,10 +7,38 @@ PersonalDataWipe 版本号定义 - 项目的唯一版本真相源
 CI 的 .github/scripts/verify-release.ps1 会校验这 4 项一致（有 tag 时一并校验 tag 名）；
 tests/PersonalDataWipe.Tests.ps1 以脚本常量为基准校验 VERSION/README，不再硬编码版本号。
 
-版本号: 2.7.0
+版本号: 2.8.0
 
 
 版本历史:
+------------------------------------------------------------------------
+
+2.8.0 - 第 3 轮修复 F（逐目标结构化结果 personaldatawipe.results/v1）:
+     - 新增逐目标结果：每个实际处理的目标记录 TargetId / PlanHash / Stage / Module /
+       Unit / Path / Status / Reason / ErrorCode / Bytes / DurationMs / Attempt / Sensitive，
+       不再只有计数；合法状态固定为 deleted / skipped / failed / protected /
+       out-of-scope / not-found / planned
+     - TargetId 稳定可重算：module|unit|normalized_path 的 SHA256 前 12 位；
+       同一运行内重复身份追加 -2 / -3 序号，保证结果文件内唯一
+     - PlanHash：版本 + 作用域开关 + 选中模块 + 排序后的目标身份 的 SHA256 前 16 位；
+       目标集合、模块、作用域、版本任一变化都会改变指纹
+     - 全部实际执行路径接入记录：Remove-PathSafe、Remove-RegistryKey、
+       Remove-PathWildcard、Remove-ItemProperty（IE Identity）、Invoke-NativeCommand
+       （wevtutil / cmdkey / reg / cipher / vssadmin）、服务停止与恢复、Appx 重置、WSL；
+       成功 / 跳过 / 失败 / 受保护 / 作用域外 / 不存在都有明确状态与原因
+     - 结果文件：默认与结构化摘要同目录的 *.results.json；新增 -ResultPath 指定路径
+       （必须是 .json）；首部 Warning 提示含个人数据；默认脱敏，-FullReport 才写原始路径
+     - -DryRun 只写 planned 与只读观测状态（skipped / not-found / protected /
+       out-of-scope），绝不出现 deleted / failed
+     - 控制台新增逐目标汇总（按模块），失败项打印 TargetId + 脱敏路径 + 原因；
+       退出码仍为 0/2/4 契约（3 仍表示取消）
+     - -FullReport 不再限制「仅 -DryRun」：同一开关作用于计划报告与结果文件；
+       -Doctor 与 -ResultPath / -FullReport 组合仍以退出码 4 中止
+     - 测试：TargetId 稳定性与序号、PlanHash 随模块/作用域/版本变化、
+       状态全覆盖、结果文件脱敏与 -FullReport、DryRun planned、结果与计数一致、
+       删除路径与顺序不变
+     - 不改变删除集合、删除顺序与退出码契约
+
 ------------------------------------------------------------------------
 
 2.7.0 - 第 3 轮修复 E（-Doctor 只读体检）:
