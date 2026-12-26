@@ -2348,7 +2348,8 @@ function ConvertTo-WipeResultArray {
     return @($InputObject)
 }
 
-# 记录一个逐目标结果。DryRun 下直接返回（由计划目标推导 planned 行）。
+# 记录一个逐目标结果。DryRun 下不写 target 行（由计划目标推导 planned 行）；
+# 目标级 failed/blocked 改记 Errors[]，保证 DryRun 结果不出现 failed 行但仍能退出 2。
 function Add-WipeTargetResult {
     param(
         [string]$Path,

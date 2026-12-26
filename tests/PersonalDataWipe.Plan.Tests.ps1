@@ -72,6 +72,10 @@ BeforeAll {
         Reset-WipePlanCache
         $script:PreviewLimit = 50
         $script:FullPreview = $false
+        $script:MaxScanEntries = 0
+        $script:ScanTruncated = $false
+        $script:ScanUnenumerated = 0
+        $script:ResultTargets = @()
         $script:CurrentModule = 'M01'
         $script:CurrentUserSid = 'S-1-5-21-1111-2222-3333-1001'
         $script:IsAdministrator = $false
